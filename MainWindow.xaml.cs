@@ -1,39 +1,57 @@
+using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Collections.ObjectModel;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace SimpleBrowser
 {
     public partial class MainWindow : Window
     {
+        // ===================== 字段 =====================
+        private CoreWebView2Environment? _environment;
+        private readonly SemaphoreSlim _envLock = new(1, 1);
         private string _downloadFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-        private bool _webViewInitialized = false;
         private string _homeUrl = "https://www.bing.com";
         private string _searchEngine = "bing";
         private Settings _settings = new Settings();
 
-        private List<TabInfo> _tabs = new List<TabInfo>();
+        private readonly List<BrowserTab> _tabs = new();
         private int _tabIdCounter = 0;
-        private TabInfo? _currentTab;
+        private BrowserTab? _currentTab;
+        private bool _suppressSelection = false;
+        private bool _recovering = false;
         private bool _devMode = false;
         private bool _safeMode = false;
 
         public MainWindow()
         {
             InitializeComponent();
-            
+
             var args = Environment.GetCommandLineArgs();
             if (args.Length > 1 && args[1].ToLower().Contains("safe"))
             {
                 _safeMode = true;
             }
-            
+
             LoadSettings();
             Loaded += MainWindow_Loaded;
+            PreviewKeyDown += Window_PreviewKeyDown;
+            LocationChanged += (s, e) => UpdatePalettePosition();
+            SizeChanged += (s, e) => UpdatePalettePosition();
         }
+
+        // ===================== 设置 =====================
+        private static string AppFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OrwtreeApps", "Shine");
 
         private string GetSettingsFilePath()
         {
@@ -82,6 +100,7 @@ namespace SimpleBrowser
             catch { }
         }
 
+        // ===================== 插件 =====================
         private string GetPluginsDirectory()
         {
             string pluginsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OrwtreeApps", "Shine", "plugins");
@@ -97,121 +116,78 @@ namespace SimpleBrowser
             var plugins = new List<PluginInfo>();
             string pluginsDir = GetPluginsDirectory();
 
-            if (!Directory.Exists(pluginsDir))
-            {
-                Directory.CreateDirectory(pluginsDir);
-                CreateSamplePlugin(pluginsDir);
-            }
-
             foreach (string pluginFolder in Directory.GetDirectories(pluginsDir))
             {
                 string manifestPath = Path.Combine(pluginFolder, "manifest.json");
-                if (File.Exists(manifestPath))
+                if (!File.Exists(manifestPath)) continue;
+                try
                 {
-                    try
+                    string json = File.ReadAllText(manifestPath);
+                    var plugin = JsonSerializer.Deserialize<PluginInfo>(json);
+                    if (plugin == null) continue;
+
+                    plugin.Name = Path.GetFileName(pluginFolder);
+                    // 默认启用, 仅在禁用列表中的插件关闭
+                    plugin.Enabled = !_settings.DisabledPlugins.Contains(plugin.Name);
+
+                    // InjectScript 支持两种形式:
+                    //   1) 以 .js / .mjs 结尾 → 当作插件目录下的脚本文件名, 读取其内容
+                    //   2) 否则 → 视为内联 JS 代码
+                    if (!string.IsNullOrWhiteSpace(plugin.InjectScript))
                     {
-                        string json = File.ReadAllText(manifestPath);
-                        var plugin = JsonSerializer.Deserialize<PluginInfo>(json);
-                        if (plugin != null)
+                        string trimmed = plugin.InjectScript.Trim();
+                        if (trimmed.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+                            trimmed.EndsWith(".mjs", StringComparison.OrdinalIgnoreCase))
                         {
-                            plugin.Name = Path.GetFileName(pluginFolder);
-                            if (_settings.EnabledPlugins.Contains(plugin.Name) || _settings.EnabledPlugins.Count == 0)
+                            string scriptPath = Path.Combine(pluginFolder, trimmed);
+                            if (File.Exists(scriptPath))
                             {
-                                plugin.Enabled = true;
+                                plugin.InjectScript = File.ReadAllText(scriptPath);
                             }
                             else
                             {
-                                plugin.Enabled = false;
+                                System.Diagnostics.Debug.WriteLine($"[Shine] 插件 {plugin.Name} 的脚本文件不存在: {scriptPath}");
+                                plugin.InjectScript = "";
                             }
-                            plugins.Add(plugin);
                         }
                     }
-                    catch { }
+
+                    plugins.Add(plugin);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Shine] 加载插件失败 {Path.GetFileName(pluginFolder)}: {ex.Message}");
                 }
             }
             return plugins;
         }
 
-        private void CreateSamplePlugin(string pluginsDir)
+        // 返回每个已启用插件的 (名称, 脚本) 列表, 调用方逐个独立注入以隔离错误
+        private List<(string Name, string Script)> GetPluginScriptList()
         {
-            string samplePluginDir = Path.Combine(pluginsDir, "SamplePlugin");
-            Directory.CreateDirectory(samplePluginDir);
-
-            var manifest = new PluginInfo
+            var list = new List<(string, string)>();
+            foreach (var plugin in LoadPlugins())
             {
-                Name = "SamplePlugin",
-                Version = "1.0",
-                Description = "示例插件 - 在页面右下角显示自定义文字",
-                Author = "OrwtreeApps",
-                InjectScript = @"
-                    (function() {
-                        var info = document.createElement('div');
-                        info.textContent = '插件已加载: SamplePlugin v1.0';
-                        info.style.cssText = 'position:fixed;bottom:50px;right:10px;background:#ff6b6b;color:#fff;padding:8px 16px;border-radius:20px;font-family:Arial;font-size:12px;z-index:999998;';
-                        document.body.appendChild(info);
-                    })();
-                "
-            };
-
-            string manifestJson = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(Path.Combine(samplePluginDir, "manifest.json"), manifestJson);
-        }
-
-        private string GetPluginScripts()
-        {
-            var scripts = new List<string>();
-            var plugins = LoadPlugins();
-
-            foreach (var plugin in plugins)
-            {
-                if (plugin.Enabled && !string.IsNullOrEmpty(plugin.InjectScript))
+                if (plugin.Enabled && !string.IsNullOrWhiteSpace(plugin.InjectScript))
                 {
-                    scripts.Add(plugin.InjectScript);
+                    list.Add((plugin.Name, plugin.InjectScript));
                 }
             }
-
-            if (scripts.Count > 0)
-            {
-                return string.Join("\n", scripts);
-            }
-            return "";
+            return list;
         }
 
+        // ===================== 初始化 =====================
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            if (_webViewInitialized) return;
-            _webViewInitialized = true;
-
             try
             {
                 UpdateStatusText("正在初始化...");
-
-                var environment = await CoreWebView2Environment.CreateAsync();
-                await WebView.EnsureCoreWebView2Async(environment);
-
-                WebView.CoreWebView2.Settings.IsScriptEnabled = true;
-                WebView.CoreWebView2.Settings.AreDefaultScriptDialogsEnabled = true;
-                WebView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-                WebView.CoreWebView2.Settings.AreDevToolsEnabled = true;
-                WebView.CoreWebView2.Settings.IsGeneralAutofillEnabled = false;
-                WebView.CoreWebView2.Settings.IsPasswordAutosaveEnabled = false;
-
-                string newUserAgent = WebView.CoreWebView2.Settings.UserAgent.Replace("Microsoft", "Chrome").Replace("Edg", "Chrome");
-                WebView.CoreWebView2.Settings.UserAgent = newUserAgent;
-
-                WebView.CoreWebView2.DownloadStarting += CoreWebView2_DownloadStarting;
-                WebView.CoreWebView2.NavigationCompleted += CoreWebView2_NavigationCompleted;
-                WebView.CoreWebView2.SourceChanged += CoreWebView2_SourceChanged;
-                WebView.CoreWebView2.NewWindowRequested += CoreWebView2_NewWindowRequested;
-                WebView.CoreWebView2.ProcessFailed += CoreWebView2_ProcessFailed;
-                
-                if (!_safeMode)
+                ApplyTheme();
+                await GetEnvironmentAsync();
+                if (!TryRestoreSession())
                 {
-                    WebView.CoreWebView2.DOMContentLoaded += CoreWebView2_DOMContentLoaded;
+                    CreateNewTab(_homeUrl);
                 }
-
-                CreateNewTab(_homeUrl);
-
                 UpdateStatusText("就绪");
             }
             catch (Exception ex)
@@ -222,59 +198,158 @@ namespace SimpleBrowser
             }
         }
 
-        private void CreateNewTab(string url)
+        // 共享环境只创建一次(带锁防并发)
+        private async Task<CoreWebView2Environment> GetEnvironmentAsync()
         {
-            if (_currentTab != null)
+            if (_environment != null) return _environment;
+            await _envLock.WaitAsync();
+            try
             {
-                _currentTab.Url = WebView.CoreWebView2?.Source ?? _currentTab.Url;
+                // 深色模式下开启 Chromium 强制暗色: 内核自动反色网页, 对 Bing/百度等所有站点生效
+                var options = new CoreWebView2EnvironmentOptions();
+                if (_settings.DarkMode)
+                {
+                    options.AdditionalBrowserArguments = "--enable-features=WebContentsForceDark";
+                }
+                _environment ??= await CoreWebView2Environment.CreateAsync(null, null, options);
+                return _environment;
             }
+            finally
+            {
+                _envLock.Release();
+            }
+        }
 
-            var tab = new TabInfo
+        // ===================== 标签管理(真标签:每个标签独立 WebView2) =====================
+        private BrowserTab CreateNewTab(string? url, bool activate = true)
+        {
+            var tab = new BrowserTab
             {
                 Id = _tabIdCounter++,
-                Title = "新标签",
-                Url = url ?? _homeUrl
+                WebView = new WebView2 { Visibility = Visibility.Collapsed },
+                PendingUrl = string.IsNullOrEmpty(url) ? null : url
             };
             _tabs.Add(tab);
-            _currentTab = tab;
+            WebViewHost.Children.Add(tab.WebView);
             UpdateTabList();
-            TabList.SelectedItem = TabList.Items.Cast<TabInfo>().FirstOrDefault(t => t.Id == tab.Id);
+            if (activate) SwitchToTab(tab);
+            _ = InitTabAsync(tab);
+            return tab;
+        }
 
-            if (WebView.CoreWebView2 != null && !string.IsNullOrEmpty(url))
+        // 初始化某个标签自己的 WebView2 并挂接事件(事件用闭包绑定到对应标签)
+        private async Task InitTabAsync(BrowserTab tab)
+        {
+            try
             {
-                try
+                var env = await GetEnvironmentAsync();
+                await tab.WebView!.EnsureCoreWebView2Async(env);
+                var core = tab.WebView.CoreWebView2;
+
+                core.Settings.IsScriptEnabled = true;
+                core.Settings.AreDefaultScriptDialogsEnabled = true;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.AreDevToolsEnabled = true;
+                core.Settings.IsGeneralAutofillEnabled = false;
+                core.Settings.IsPasswordAutosaveEnabled = false;
+                try { core.Settings.UserAgent = core.Settings.UserAgent.Replace("Microsoft", "Chrome").Replace("Edg", "Chrome"); } catch { }
+
+                core.NavigationStarting += (s, e) => OnNavigationStarting(tab, e);
+                core.SourceChanged += (s, e) => OnSourceChanged(tab);
+                core.NavigationCompleted += (s, e) => OnNavigationCompleted(tab, e);
+                core.DocumentTitleChanged += (s, e) => OnTitleChanged(tab);
+                core.DownloadStarting += (s, e) => OnDownloadStarting(e);
+                core.NewWindowRequested += (s, e) =>
                 {
-                    WebView.CoreWebView2.Navigate(url);
+                    // 弹窗改为新标签打开
+                    e.Handled = true;
+                    if (!string.IsNullOrEmpty(e.Uri)) CreateNewTab(e.Uri);
+                };
+                core.DOMContentLoaded += (s, e) => OnDomContentLoaded(tab);
+                core.ProcessFailed += (s, e) => OnProcessFailed(tab, e);
+
+                tab.Ready = true;
+
+                // 同步网页 prefers-color-scheme
+                try { core.Profile.PreferredColorScheme = _settings.DarkMode ? CoreWebView2PreferredColorScheme.Dark : CoreWebView2PreferredColorScheme.Light; } catch { }
+
+                // Ctrl+K 命令面板: WebView2 拿到焦点时 WPF 收不到按键, 改为向每个页面注入脚本转发消息
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                    "document.addEventListener('keydown',function(e){if(e.ctrlKey&&!e.altKey&&!e.shiftKey&&(e.key==='k'||e.key==='K')){e.preventDefault();chrome.webview.postMessage('shine://palette');}},true);");
+                core.WebMessageReceived += (s, e) => HandleWebMessage(e);
+                if (!string.IsNullOrEmpty(tab.PendingUrl))
+                {
+                    string target = tab.PendingUrl;
+                    tab.PendingUrl = null;
+                    core.Navigate(NormalizeUrl(target));
                 }
-                catch { }
             }
+            catch (Exception ex)
+            {
+                if (tab == _currentTab) UpdateStatusText($"初始化失败: {ex.Message}");
+            }
+        }
+
+        // 切换标签:只切换可见性,不重新导航,页面状态完整保留
+        private void SwitchToTab(BrowserTab tab)
+        {
+            if (_currentTab?.WebView != null)
+            {
+                _currentTab.WebView.Visibility = Visibility.Collapsed;
+            }
+            _currentTab = tab;
+            tab.WebView!.Visibility = Visibility.Visible;
+            FadeIn(tab.WebView); // 平滑过渡
+
+            _suppressSelection = true;
+            TabList.SelectedItem = tab;
+            _suppressSelection = false;
+
+            UpdateAddressBarText(tab.Url);
+            bool ready = tab.WebView.CoreWebView2 != null;
+            UpdateNavButtons(ready && tab.WebView.CanGoBack, ready && tab.WebView.CanGoForward);
+            UpdateStatusText("就绪");
+        }
+
+        private void CloseTab(BrowserTab tab)
+        {
+            int idx = _tabs.IndexOf(tab);
+            _tabs.Remove(tab);
+            if (tab.WebView != null)
+            {
+                WebViewHost.Children.Remove(tab.WebView);
+                try { tab.WebView.Dispose(); } catch { }
+            }
+
+            if (_tabs.Count == 0)
+            {
+                _currentTab = null;
+                CreateNewTab(_homeUrl);
+                return;
+            }
+            if (_currentTab == tab)
+            {
+                _currentTab = null;
+                SwitchToTab(_tabs[Math.Min(idx, _tabs.Count - 1)]);
+            }
+            UpdateTabList();
         }
 
         private void UpdateTabList()
         {
             TabList.ItemsSource = null;
             TabList.ItemsSource = _tabs;
+            _suppressSelection = true;
+            TabList.SelectedItem = _currentTab;
+            _suppressSelection = false;
         }
 
         private void TabList_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (TabList.SelectedItem is TabInfo selectedTab)
+            if (_suppressSelection) return;
+            if (TabList.SelectedItem is BrowserTab t && t != _currentTab)
             {
-                if (_currentTab != null && WebView.CoreWebView2 != null)
-                {
-                    _currentTab.Url = WebView.CoreWebView2.Source;
-                }
-
-                _currentTab = selectedTab;
-
-                if (WebView.CoreWebView2 != null && !string.IsNullOrEmpty(selectedTab.Url))
-                {
-                    try
-                    {
-                        WebView.CoreWebView2.Navigate(selectedTab.Url);
-                    }
-                    catch { }
-                }
+                SwitchToTab(t);
             }
         }
 
@@ -282,31 +357,8 @@ namespace SimpleBrowser
         {
             if (sender is Button btn && btn.Tag is int tabId)
             {
-                var tabToRemove = _tabs.FirstOrDefault(t => t.Id == tabId);
-                if (tabToRemove != null)
-                {
-                    _tabs.Remove(tabToRemove);
-
-                    if (_tabs.Count == 0)
-                    {
-                        CreateNewTab(_homeUrl);
-                    }
-                    else if (_currentTab?.Id == tabId)
-                    {
-                        _currentTab = _tabs.LastOrDefault();
-                        TabList.SelectedItem = _currentTab;
-                        if (WebView.CoreWebView2 != null && !string.IsNullOrEmpty(_currentTab?.Url))
-                        {
-                            try
-                            {
-                                WebView.CoreWebView2.Navigate(_currentTab.Url);
-                            }
-                            catch { }
-                        }
-                    }
-
-                    UpdateTabList();
-                }
+                var tab = _tabs.FirstOrDefault(t => t.Id == tabId);
+                if (tab != null) CloseTab(tab);
             }
         }
 
@@ -315,28 +367,768 @@ namespace SimpleBrowser
             CreateNewTab(_homeUrl);
         }
 
-        private void UpdateStatusText(string text)
+        // ===================== 每个标签的 WebView2 事件 =====================
+        // 安全模式在这里拦截:覆盖地址栏输入和页面内点击的所有导航
+        private void OnNavigationStarting(BrowserTab tab, CoreWebView2NavigationStartingEventArgs e)
         {
-            if (Dispatcher.CheckAccess())
+            if (!_safeMode) return;
+            if (IsAllowedInSafeMode(e.Uri)) return;
+
+            e.Cancel = true;
+            Dispatcher.Invoke(() =>
             {
-                StatusText.Text = text;
+                try
+                {
+                    tab.IsInternalPage = true;
+                    tab.WebView!.CoreWebView2?.NavigateToString(BlockedHtml);
+                }
+                catch { }
+                if (tab == _currentTab) UpdateStatusText("安全模式已拦截: 仅允许 .com/.cn 域名");
+            });
+        }
+
+        // 安全模式域名判断:解析 Host,而不是对整段 URL 做 EndsWith
+        private static bool IsAllowedInSafeMode(string uri)
+        {
+            if (string.IsNullOrEmpty(uri)) return true;
+            if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+                uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!Uri.TryCreate(uri, UriKind.Absolute, out var u)) return true;
+            if (u.Scheme != "http" && u.Scheme != "https") return true;
+            string host = u.Host;
+            return host.EndsWith(".com", StringComparison.OrdinalIgnoreCase) ||
+                   host.EndsWith(".cn", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void OnSourceChanged(BrowserTab tab)
+        {
+            var core = tab.WebView?.CoreWebView2;
+            if (core == null) return;
+            string source = core.Source;
+            // 内部页面(NavigateToString)不回写 Url
+            if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return;
+            tab.Url = source;
+            if (tab == _currentTab) UpdateAddressBarText(source);
+        }
+
+        private void OnNavigationCompleted(BrowserTab tab, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (tab != _currentTab) return;
+            if (e.IsSuccess)
+            {
+                UpdateStatusText("加载完成");
+                UpdateNavButtons(tab.WebView!.CanGoBack, tab.WebView.CanGoForward);
             }
             else
             {
-                Dispatcher.Invoke(() => StatusText.Text = text);
+                UpdateStatusText($"加载失败: {e.WebErrorStatus}");
             }
+        }
+
+        private void OnTitleChanged(BrowserTab tab)
+        {
+            var core = tab.WebView?.CoreWebView2;
+            if (core == null) return;
+            string title = core.DocumentTitle;
+            if (string.IsNullOrEmpty(title)) return;
+            Dispatcher.BeginInvoke(() =>
+            {
+                tab.Title = title;
+                UpdateTabList();
+            });
+        }
+
+        private void OnDownloadStarting(CoreWebView2DownloadStartingEventArgs e)
+        {
+            string fileName = Path.GetFileName(e.DownloadOperation.ResultFilePath);
+            // 应用设置里的下载路径
+            try
+            {
+                if (!string.IsNullOrEmpty(_downloadFolder))
+                {
+                    Directory.CreateDirectory(_downloadFolder);
+                    e.ResultFilePath = Path.Combine(_downloadFolder, fileName);
+                }
+            }
+            catch { }
+
+            Dispatcher.Invoke(() => DownloadStatus.Text = $"下载: {fileName}");
+
+            e.DownloadOperation.StateChanged += (s, args) =>
+            {
+                Dispatcher.Invoke(() =>
+                {
+                    var state = e.DownloadOperation.State;
+                    if (state == CoreWebView2DownloadState.Completed)
+                        DownloadStatus.Text = $"已下载: {fileName}";
+                    else if (state == CoreWebView2DownloadState.InProgress)
+                        DownloadStatus.Text = $"下载中: {fileName}";
+                    else if (state == CoreWebView2DownloadState.Interrupted)
+                        DownloadStatus.Text = "下载中断";
+                });
+            };
+        }
+
+        private void OnDomContentLoaded(BrowserTab tab)
+        {
+            var core = tab.WebView?.CoreWebView2;
+            if (core == null) return;
+            if (tab.IsInternalPage) return; // 内部页面不注入
+
+            // 1) 名言注入(安全模式下禁用)
+            if (!_safeMode && !string.IsNullOrEmpty(QuotesScript))
+            {
+                try { _ = core.ExecuteScriptAsync(QuotesScript); } catch { }
+            }
+
+            // 2) 插件逐个独立注入: 每个插件包一层 try/catch, 并单独 ExecuteScriptAsync,
+            //    这样某个插件语法错误/运行时异常不会影响其它插件和名言
+            foreach (var (name, script) in GetPluginScriptList())
+            {
+                string escapedName = name.Replace("\\", "\\\\").Replace("'", "\\'");
+                string wrapped =
+                    $"(function(){{try{{\n{script}\nconsole.log('[Shine Plugin] {escapedName} loaded');}}catch(e){{console.error('[Shine Plugin] {escapedName} error:', e);}}}})();";
+                try { _ = core.ExecuteScriptAsync(wrapped); } catch { }
+            }
+        }
+
+        private void OnProcessFailed(BrowserTab tab, CoreWebView2ProcessFailedEventArgs e)
+        {
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                _ = RecoverAllAsync();
+            }
+            else
+            {
+                try { tab.WebView?.CoreWebView2?.Reload(); } catch { }
+            }
+        }
+
+        // 浏览器主进程崩溃:重建环境并按保存的 URL 恢复所有标签
+        private async Task RecoverAllAsync(string statusMessage = "浏览器进程崩溃, 正在恢复...")
+        {
+            if (_recovering) return;
+            _recovering = true;
+            try
+            {
+                UpdateStatusText(statusMessage);
+                var snapshot = _tabs.Select(t => (t.Url, t.IsInternalPage)).ToList();
+                int currentIndex = _currentTab != null ? _tabs.IndexOf(_currentTab) : 0;
+
+                foreach (var t in _tabs)
+                {
+                    try { WebViewHost.Children.Remove(t.WebView); t.WebView?.Dispose(); } catch { }
+                }
+                _tabs.Clear();
+                _currentTab = null;
+                _environment = null;
+
+                await GetEnvironmentAsync();
+                foreach (var s in snapshot)
+                {
+                    var nt = CreateNewTab(null, activate: false);
+                    if (!s.IsInternalPage && !string.IsNullOrEmpty(s.Url))
+                    {
+                        nt.PendingUrl = s.Url;
+                    }
+                }
+                if (_tabs.Count > 0)
+                {
+                    SwitchToTab(_tabs[Math.Clamp(currentIndex, 0, _tabs.Count - 1)]);
+                }
+                UpdateStatusText("已恢复");
+            }
+            catch
+            {
+                UpdateStatusText("恢复失败, 请重启浏览器");
+            }
+            finally
+            {
+                _recovering = false;
+            }
+        }
+
+        // ===================== 主题切换重启(带会话恢复) =====================
+        private void RestartWithSession()
+        {
+            try
+            {
+                // 首行为活动标签序号, 其余为各标签 URL; 内部页面存空串
+                Directory.CreateDirectory(AppFolder);
+                var lines = new List<string> { (_currentTab != null ? _tabs.IndexOf(_currentTab) : 0).ToString() };
+                lines.AddRange(_tabs.Select(t => t.IsInternalPage ? "" : t.Url));
+                File.WriteAllLines(Path.Combine(AppFolder, "restart_session.txt"), lines);
+            }
+            catch { }
+
+            try { Process.Start(Environment.ProcessPath!); } catch { }
+            Application.Current.Shutdown();
+        }
+
+        // 启动时若存在重启会话文件则恢复标签, 返回是否已恢复
+        private bool TryRestoreSession()
+        {
+            string file = Path.Combine(AppFolder, "restart_session.txt");
+            if (!File.Exists(file)) return false;
+            try
+            {
+                var lines = File.ReadAllLines(file);
+                File.Delete(file); // 一次性文件, 读完即删
+                if (lines.Length < 1) return false;
+
+                int active = int.TryParse(lines[0], out int a) ? a : 0;
+                BrowserTab? toActivate = null;
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    var t = CreateNewTab(null, activate: false);
+                    if (!string.IsNullOrWhiteSpace(lines[i])) t.PendingUrl = lines[i];
+                    if (i - 1 == active) toActivate = t;
+                }
+                if (_tabs.Count == 0) return false;
+                SwitchToTab(toActivate ?? _tabs[0]);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        // ===================== 导航与 shine:// 协议 =====================
+        private void NavigateToUrl(string url)
+        {
+            if (_currentTab == null || string.IsNullOrWhiteSpace(url)) return;
+            string trimmed = url.Trim();
+            var tab = _currentTab;
+
+            if (trimmed.StartsWith("safe://", StringComparison.OrdinalIgnoreCase))
+            {
+                EnableSafeMode(tab);
+                return;
+            }
+            if (trimmed.StartsWith("default://", StringComparison.OrdinalIgnoreCase))
+            {
+                DisableSafeMode(tab);
+                return;
+            }
+
+            if (trimmed.StartsWith("shine://", StringComparison.OrdinalIgnoreCase))
+            {
+                string path = trimmed.Substring("shine://".Length).Trim().TrimEnd('/');
+
+                // 终端是独立的系统窗口, 不在标签内打开
+                if (path.Equals("terminal", StringComparison.OrdinalIgnoreCase))
+                {
+                    LaunchSystemTerminal();
+                    return;
+                }
+
+                tab.Url = trimmed;
+
+                switch (path.ToLowerInvariant())
+                {
+                    case "":
+                    case "home":
+                        NavigateCurrentTo(string.IsNullOrEmpty(_homeUrl) ? "https://www.bing.com" : _homeUrl);
+                        return;
+                    case "settings":
+                        SettingsButton_Click(this, new RoutedEventArgs());
+                        return;
+                    case "safe":
+                        EnableSafeMode(tab);
+                        return;
+                    case "dev":
+                        PromptDevPassword();
+                        return;
+                    case "chrome":
+                        ShowChromeVersion(tab);
+                        return;
+                    case "game":
+                        tab.IsInternalPage = true;
+                        ShowInternalPage(tab, GameHtml, "游戏已加载");
+                        return;
+                    case "plugins":
+                        ShowPluginsPage(tab);
+                        return;
+                    case "about":
+                        ShowAboutPage(tab);
+                        return;
+                    default:
+                        if (!string.IsNullOrEmpty(_settings.CustomPageName) &&
+                            path.Equals(_settings.CustomPageName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrEmpty(_settings.CustomPageHtml))
+                            {
+                                ShowInternalPage(tab, _settings.CustomPageHtml, "加载中...");
+                            }
+                            else
+                            {
+                                UpdateStatusText("自定义页面内容未设置");
+                            }
+                        }
+                        else
+                        {
+                            ShowInternalPage(tab,
+                                "<html><body style='font-family:Arial;padding:40px;text-align:center;background:#f5f5f5'><h1>Shine Protocol</h1><p>Command: <b>" +
+                                System.Net.WebUtility.HtmlEncode(path) + "</b></p></body></html>",
+                                "未知命令");
+                        }
+                        return;
+                }
+            }
+
+            NavigateCurrentTo(NormalizeUrl(trimmed));
+        }
+
+        private void NavigateCurrentTo(string url)
+        {
+            var tab = _currentTab;
+            if (tab == null) return;
+            tab.IsInternalPage = false;
+            if (tab.Ready && tab.WebView?.CoreWebView2 != null)
+            {
+                try
+                {
+                    UpdateStatusText("加载中...");
+                    tab.WebView.CoreWebView2.Navigate(url);
+                }
+                catch (Exception ex)
+                {
+                    UpdateStatusText($"导航失败: {ex.Message}");
+                }
+            }
+            else
+            {
+                tab.PendingUrl = url;
+            }
+        }
+
+        private string NormalizeUrl(string input)
+        {
+            string t = input.Trim();
+            if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                t.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+            {
+                return t;
+            }
+            if (t.Contains('.') && !t.Contains(' ')) return "https://" + t;
+            return GetSearchUrl(t);
+        }
+
+        private string GetSearchUrl(string query)
+        {
+            // 安全模式强制使用 Bing
+            string engine = _safeMode ? "bing" : _searchEngine;
+            return engine switch
+            {
+                "baidu" => $"https://www.baidu.com/s?wd={Uri.EscapeDataString(query)}",
+                "google" => $"https://www.google.cn/search?q={Uri.EscapeDataString(query)}",
+                "deepseek" or "Deepseek" => "https://chat.deepseek.com/",
+                _ => $"https://www.bing.com/search?q={Uri.EscapeDataString(query)}"
+            };
+        }
+
+        private void ShowInternalPage(BrowserTab tab, string html, string statusText)
+        {
+            tab.IsInternalPage = true;
+            if (tab.Ready && tab.WebView?.CoreWebView2 != null)
+            {
+                try { tab.WebView.CoreWebView2.NavigateToString(html); } catch { }
+            }
+            UpdateStatusText(statusText);
+        }
+
+        private void EnableSafeMode(BrowserTab tab)
+        {
+            _safeMode = true;
+            ShowInternalPage(tab, SafeModeHtml, "安全模式已启动");
+        }
+
+        private void DisableSafeMode(BrowserTab tab)
+        {
+            _safeMode = false;
+            ShowInternalPage(tab, DefaultModeHtml, "已切换到原版模式");
+        }
+
+        private void PromptDevPassword()
+        {
+            Dispatcher.Invoke(() =>
+            {
+                var passwordBox = new PasswordBox { Width = 200, Margin = new Thickness(0, 10, 0, 10) };
+                var panel = new StackPanel();
+                panel.Children.Add(new TextBlock { Text = "请输入开发者密码:", Margin = new Thickness(0, 0, 0, 5) });
+                panel.Children.Add(passwordBox);
+
+                var dialog = new Window
+                {
+                    Title = "开发者模式",
+                    Content = panel,
+                    Width = 280,
+                    Height = 150,
+                    WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                    Owner = this,
+                    ResizeMode = ResizeMode.NoResize
+                };
+
+                var okButton = new Button { Content = "确定", Width = 80, Margin = new Thickness(0, 10, 0, 0) };
+                okButton.Click += (s, e) => { dialog.DialogResult = true; };
+                panel.Children.Add(okButton);
+
+                if (dialog.ShowDialog() == true)
+                {
+                    // 密码可在 settings.json 的 DevPassword 中修改
+                    if (passwordBox.Password == _settings.DevPassword)
+                    {
+                        _devMode = true;
+                        UpdateStatusText("开发者模式已开启");
+                    }
+                    else
+                    {
+                        UpdateStatusText("密码错误");
+                    }
+                }
+            });
+        }
+
+        private void ShowChromeVersion(BrowserTab tab)
+        {
+            try
+            {
+                string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
+                string html = $@"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <style>
+        body {{
+            font-family: Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+        }}
+        .container {{
+            text-align: center;
+            padding: 40px;
+            background: rgba(255,255,255,0.1);
+            border-radius: 20px;
+        }}
+        h1 {{ font-size: 48px; margin-bottom: 10px; }}
+        .version {{ font-size: 24px; opacity: 0.9; }}
+    </style>
+</head>
+<body>
+    <div class='container'>
+        <h1>Chrome Version</h1>
+        <div class='version'>{version}</div>
+    </div>
+</body>
+</html>";
+                ShowInternalPage(tab, html, "Chrome 版本");
+            }
+            catch (Exception ex)
+            {
+                UpdateStatusText($"获取版本失败: {ex.Message}");
+            }
+        }
+
+        private void ShowPluginsPage(BrowserTab tab)
+        {
+            var plugins = LoadPlugins();
+            var sb = new StringBuilder();
+            sb.Append(@"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <style>
+        body { font-family: Arial, sans-serif; background: #1a1a2e; color: white; padding: 20px; }
+        .container { max-width: 800px; margin: 0 auto; }
+        h1 { color: #00ff88; text-align: center; }
+        .plugin { background: rgba(255,255,255,0.1); padding: 15px; margin: 10px 0; border-radius: 10px; }
+        .plugin h3 { color: #00d9ff; margin: 0 0 5px 0; }
+        .plugin p { color: #888; margin: 5px 0; }
+        .plugin .enabled { color: #00ff88; }
+        .plugin .disabled { color: #ff4444; }
+        .plugin .author { font-size: 12px; color: #666; }
+        .tip { text-align: center; color: #666; margin-top: 20px; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class='container'>
+        <h1>插件管理</h1>");
+
+            if (plugins.Count == 0)
+            {
+                sb.Append("<p style='text-align:center;color:#888;'>暂无插件</p>");
+            }
+            else
+            {
+                foreach (var plugin in plugins)
+                {
+                    string status = plugin.Enabled ? "<span class='enabled'>已启用</span>" : "<span class='disabled'>已禁用</span>";
+                    sb.Append($@"
+                        <div class='plugin'>
+                            <h3>{System.Net.WebUtility.HtmlEncode(plugin.Name)} {status}</h3>
+                            <p>{System.Net.WebUtility.HtmlEncode(plugin.Description)}</p>
+                            <p class='author'>版本: {plugin.Version} | 作者: {System.Net.WebUtility.HtmlEncode(plugin.Author)}</p>
+                        </div>");
+                }
+            }
+
+            sb.Append(@"
+        <div class='tip'>
+            插件目录: %APPDATA%\OrwtreeApps\Shine\plugins<br>
+            每个插件是一个文件夹, 包含 manifest.json 文件
+        </div>
+    </div>
+</body>
+</html>");
+            ShowInternalPage(tab, sb.ToString(), "插件列表");
+        }
+
+        // ===================== shine://about 关于页 =====================
+        // 从 AppFolder 读取 about.html; 找不到时回退到内置页面
+        private void ShowAboutPage(BrowserTab tab)
+        {
+            string html = null;
+            try
+            {
+                string appFolder = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "OrwtreeApps", "Shine");
+                string aboutFile = Path.Combine(appFolder, "about.html");
+                if (File.Exists(aboutFile))
+                {
+                    html = File.ReadAllText(aboutFile);
+                }
+                else
+                {
+                    // 兼容: 检查 exe 同目录
+                    string baseFile = Path.Combine(AppContext.BaseDirectory, "about.html");
+                    if (File.Exists(baseFile)) html = File.ReadAllText(baseFile);
+                }
+            }
+            catch { }
+
+            if (string.IsNullOrEmpty(html))
+            {
+                html = "<!DOCTYPE html><html><head><meta charset='utf-8'><title>ShineBrowser</title></head>" +
+                       "<body style='font-family:Segoe UI;padding:40px;background:#0f1117;color:#e8eaf0;text-align:center'>" +
+                       "<h1>ShineBrowser</h1><p>about.html 未找到, 请重新生成。</p></body></html>";
+            }
+            tab.IsInternalPage = true;
+            ShowInternalPage(tab, html, "关于 ShineBrowser");
+        }
+
+        // ===================== shine://terminal 系统终端 =====================
+        private bool _terminalServerStarted = false;
+
+        // 打开独立的 PowerShell 窗口作为终端, 通过命名管道与浏览器通信
+        private void LaunchSystemTerminal()
+        {
+            try
+            {
+                StartTerminalServer();
+                string script = EnsureTerminalScript();
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{script}\"",
+                    UseShellExecute = true
+                });
+                UpdateStatusText("终端已启动");
+            }
+            catch (Exception ex)
+            {
+                UpdateStatusText($"终端启动失败: {ex.Message}");
+            }
+        }
+
+        // 运行时把终端脚本写到 %APPDATA%\OrwtreeApps\Shine\terminal.ps1
+        private string EnsureTerminalScript()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "OrwtreeApps", "Shine");
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, "terminal.ps1");
+            // 必须带 BOM 的 UTF-8, 否则 powershell.exe 5.1 按 GBK 解析, 中文字符会破坏引号导致语法错误
+            File.WriteAllText(path, TerminalPs1, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            return path;
+        }
+
+        // 命名管道服务器: 一次连接处理一条命令并回传结果文本
+        private void StartTerminalServer()
+        {
+            if (_terminalServerStarted) return;
+            _terminalServerStarted = true;
+            Task.Run(async () =>
+            {
+                while (true)
+                {
+                    try
+                    {
+                        using var pipe = new NamedPipeServerStream("ShineTerminal", PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                        await pipe.WaitForConnectionAsync();
+                        using var reader = new StreamReader(pipe);
+                        using var writer = new StreamWriter(pipe) { AutoFlush = true };
+                        string? cmd = await reader.ReadLineAsync();
+                        if (!string.IsNullOrEmpty(cmd))
+                        {
+                            string resp = await HandleTerminalCommandAsync(cmd);
+                            await writer.WriteAsync(resp);
+                        }
+                    }
+                    catch { }
+                    await Task.Delay(200);
+                }
+            });
+        }
+
+        private async Task<string> HandleTerminalCommandAsync(string raw)
+        {
+            string cmd = raw.Trim();
+            if (cmd.Length == 0) return "";
+
+            if (cmd.Equals("help", StringComparison.OrdinalIgnoreCase))
+            {
+                return "可用命令:\n" +
+                       "  HELP                显示本帮助\n" +
+                       "  CREAT WEB 'URL'     在新标签中打开网页 (也支持 CREATE WEB)\n" +
+                       "  DEL WEB 'URL'       关闭所有网址包含该内容的标签\n" +
+                       "  KILL ID <编号>      关闭指定 ID 的标签 (ID 见 PS 输出)\n" +
+                       "  PS                  显示所有打开页面的资源占用\n" +
+                       "  SAFE                开启安全模式 (仅允许 .com/.cn, 强制 Bing)\n" +
+                       "  UNSAFE              关闭安全模式\n" +
+                       "  CLEAR               清空终端\n" +
+                       "  EXIT                关闭终端";
+            }
+
+            if (cmd.Equals("ps", StringComparison.OrdinalIgnoreCase))
+            {
+                return await BuildPsReportAsync();
+            }
+
+            // CREAT WEB 'URL' / CREATE WEB "URL" / CREATE WEB URL
+            var m = Regex.Match(cmd, @"^creat(?:e)?\s+web\s+(.+)$", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                string url = m.Groups[1].Value.Trim().Trim('\'', '"');
+                if (url.Length == 0) return "用法: CREAT WEB 'URL'";
+                string finalUrl = NormalizeUrl(url);
+                BrowserTab? nt = null;
+                Dispatcher.Invoke(() => nt = CreateNewTab(finalUrl)); // 管道线程需切回 UI 线程
+                return $"OK 已打开新标签 #{nt!.Id}: {finalUrl}";
+            }
+
+            // SAFE / UNSAFE: 开关安全模式
+            if (cmd.Equals("safe", StringComparison.OrdinalIgnoreCase))
+            {
+                Dispatcher.Invoke(() => { _safeMode = true; UpdateStatusText("安全模式已启动"); });
+                return "OK 安全模式已开启 (仅允许 .com/.cn, 搜索强制 Bing)";
+            }
+            if (cmd.Equals("unsafe", StringComparison.OrdinalIgnoreCase))
+            {
+                Dispatcher.Invoke(() => { _safeMode = false; UpdateStatusText("已切换到原版模式"); });
+                return "OK 已退出安全模式";
+            }
+
+            // DEL WEB 'URL': 关闭所有网址包含该内容的标签
+            var del = Regex.Match(cmd, @"^del\s+web\s+(.+)$", RegexOptions.IgnoreCase);
+            if (del.Success)
+            {
+                string arg = del.Groups[1].Value.Trim().Trim('\'', '"');
+                if (arg.Length == 0) return "用法: DEL WEB 'URL'";
+                int closed = 0;
+                Dispatcher.Invoke(() =>
+                {
+                    var targets = _tabs.Where(t => t.Url.Contains(arg, StringComparison.OrdinalIgnoreCase)).ToList();
+                    foreach (var t in targets) { CloseTab(t); closed++; }
+                });
+                return closed > 0 ? $"OK 已关闭 {closed} 个标签" : $"没有找到网址包含 '{arg}' 的标签";
+            }
+
+            // KILL ID <编号>: 按 PS 输出里的 ID 关闭标签
+            var kill = Regex.Match(cmd, @"^kill\s+(?:id\s+)?(.+)$", RegexOptions.IgnoreCase);
+            if (kill.Success)
+            {
+                string arg = kill.Groups[1].Value.Trim().Trim('\'', '"');
+                if (!int.TryParse(arg, out int id)) return "用法: KILL ID <编号>  (编号见 PS 输出)";
+                bool ok = false;
+                Dispatcher.Invoke(() =>
+                {
+                    var t = _tabs.FirstOrDefault(x => x.Id == id);
+                    if (t != null) { CloseTab(t); ok = true; }
+                });
+                return ok ? $"OK 已关闭标签 #{id}" : $"没有找到 ID 为 {id} 的标签";
+            }
+
+            return $"未知命令: {cmd}\n输入 HELP 查看可用命令";
+        }
+
+        // PS: 每个页面的 JS 堆占用 + WebView2 进程总览
+        private async Task<string> BuildPsReportAsync()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("打开的页面:");
+
+            foreach (var t in _tabs)
+            {
+                string heap = "-";
+                try
+                {
+                    var core = t.WebView?.CoreWebView2;
+                    if (core != null)
+                    {
+                        string r = await core.ExecuteScriptAsync(
+                            "(function(){try{return performance.memory?(performance.memory.usedJSHeapSize/1048576).toFixed(1)+' MB':'-';}catch(e){return '-';}})()");
+                        heap = JsonSerializer.Deserialize<string>(r) ?? "-";
+                    }
+                }
+                catch { }
+
+                string title = t.Title.Length > 20 ? t.Title.Substring(0, 20) + "…" : t.Title;
+                sb.AppendLine($"  [{t.Id}] {title}");
+                sb.AppendLine($"      URL: {t.Url}");
+                sb.AppendLine($"      JS堆: {heap}");
+            }
+
+            try
+            {
+                var procs = Process.GetProcessesByName("msedgewebview2");
+                long total = 0;
+                foreach (var p in procs)
+                {
+                    try { total += p.WorkingSet64; } catch { }
+                    finally { p.Dispose(); }
+                }
+                sb.AppendLine($"WebView2 进程: {procs.Length} 个, 合计约 {total / 1048576} MB (系统全部 WebView2 进程, 近似值)");
+            }
+            catch { }
+
+            return sb.ToString().TrimEnd();
+        }
+
+        // ===================== UI 辅助 =====================
+        private static void FadeIn(UIElement el)
+        {
+            var anim = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(180))
+            {
+                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+            };
+            el.BeginAnimation(OpacityProperty, anim);
+        }
+
+        private void UpdateStatusText(string text)
+        {
+            if (Dispatcher.CheckAccess()) StatusText.Text = text;
+            else Dispatcher.Invoke(() => StatusText.Text = text);
         }
 
         private void UpdateAddressBarText(string text)
         {
-            if (Dispatcher.CheckAccess())
-            {
-                AddressBar.Text = text;
-            }
-            else
-            {
-                Dispatcher.Invoke(() => AddressBar.Text = text);
-            }
+            if (Dispatcher.CheckAccess()) AddressBar.Text = text;
+            else Dispatcher.Invoke(() => AddressBar.Text = text);
         }
 
         private void UpdateNavButtons(bool canGoBack, bool canGoForward)
@@ -356,119 +1148,711 @@ namespace SimpleBrowser
             }
         }
 
-        private void CoreWebView2_SourceChanged(object? sender, CoreWebView2SourceChangedEventArgs e)
+        // ===================== 深色模式 =====================
+        private void ApplyTheme()
         {
-            if (WebView.CoreWebView2 != null)
-            {
-                string source = WebView.CoreWebView2.Source;
-                UpdateAddressBarText(source);
-
-                if (_currentTab != null)
+            bool dark = _settings.DarkMode;
+            // 浅色 / 深色两套配色, 直接改共享画刷的 Color, UI 即时刷新
+            var palette = dark
+                ? new Dictionary<string, string>
                 {
-                    _currentTab.Url = source;
+                    ["WindowBgBrush"] = "#17191D", ["PanelBrush"] = "#24272D", ["BorderBrushC"] = "#3A3E45",
+                    ["TextBrush"] = "#E5E7EB", ["SubTextBrush"] = "#9CA3AF", ["FaintTextBrush"] = "#6B7280",
+                    ["InputBgBrush"] = "#2B2F36", ["HoverBrush"] = "#2E323A", ["PressedBrush"] = "#383D46",
+                    ["TabStripBrush"] = "#1A1D21", ["TabHoverBrush"] = "#2E323A", ["ContentBrush"] = "#24272D",
+                    ["AccentBrush"] = "#818CF8"
+                }
+                : new Dictionary<string, string>
+                {
+                    ["WindowBgBrush"] = "#F3F4F6", ["PanelBrush"] = "#FFFFFF", ["BorderBrushC"] = "#E5E7EB",
+                    ["TextBrush"] = "#1F2937", ["SubTextBrush"] = "#6B7280", ["FaintTextBrush"] = "#9CA3AF",
+                    ["InputBgBrush"] = "#F6F6F8", ["HoverBrush"] = "#ECECF2", ["PressedBrush"] = "#E0E0EA",
+                    ["TabStripBrush"] = "#E9EAEE", ["TabHoverBrush"] = "#E2E3E9", ["ContentBrush"] = "#FFFFFF",
+                    ["AccentBrush"] = "#6366F1"
+                };
 
-                    string title = WebView.CoreWebView2.DocumentTitle;
-                    if (!string.IsNullOrEmpty(title))
-                    {
-                        Dispatcher.Invoke(() =>
-                        {
-                            _currentTab.Title = title;
-                            UpdateTabList();
-                        });
-                    }
+            foreach (var kv in palette)
+            {
+                // XAML 里的画刷资源是冻结的, 不能改 Color, 只能整体替换; DynamicResource 引用会自动刷新
+                Resources[kv.Key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(kv.Value));
+            }
+
+            // 让所有标签页跟随 prefers-color-scheme
+            var scheme = dark ? CoreWebView2PreferredColorScheme.Dark : CoreWebView2PreferredColorScheme.Light;
+            foreach (var t in _tabs)
+            {
+                try { if (t.WebView?.CoreWebView2 != null) t.WebView.CoreWebView2.Profile.PreferredColorScheme = scheme; } catch { }
+            }
+        }
+
+        // ===================== 工具栏事件 =====================
+        private void AddressBar_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                string input = AddressBar.Text;
+                UpdateStatusText($"正在访问: {input}");
+                NavigateToUrl(input);
+            }
+        }
+
+        private void BackButton_Click(object sender, RoutedEventArgs e)
+        {
+            var wv = _currentTab?.WebView;
+            if (wv?.CoreWebView2 != null && wv.CanGoBack) wv.GoBack();
+        }
+
+        private void ForwardButton_Click(object sender, RoutedEventArgs e)
+        {
+            var wv = _currentTab?.WebView;
+            if (wv?.CoreWebView2 != null && wv.CanGoForward) wv.GoForward();
+        }
+
+        private void RefreshButton_Click(object sender, RoutedEventArgs e)
+        {
+            _currentTab?.WebView?.CoreWebView2?.Reload();
+        }
+
+        private void HomeButton_Click(object sender, RoutedEventArgs e)
+        {
+            NavigateToUrl(_homeUrl);
+        }
+
+        private void SettingsButton_Click(object sender, RoutedEventArgs e)
+        {
+            bool oldDark = _settings.DarkMode;
+            var settingsWindow = new SettingsWindow(_settings, _devMode);
+            settingsWindow.Owner = this;
+            if (settingsWindow.ShowDialog() == true)
+            {
+                _settings = settingsWindow.GetSettings();
+                _homeUrl = _settings.HomeUrl;
+                _searchEngine = _settings.SearchEngine;
+                _downloadFolder = _settings.DownloadPath;
+                SaveSettings();
+                ApplyTheme();
+                // 强制网页暗色是进程级启动参数, 同进程换环境不可靠, 直接带会话重启
+                if (_settings.DarkMode != oldDark)
+                {
+                    RestartWithSession();
+                    return;
                 }
             }
         }
 
-        private void CoreWebView2_NavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+        // ===================== 命令面板(Ctrl+K) =====================
+        private class PaletteItem
         {
-            if (e.IsSuccess)
-            {
-                UpdateStatusText("加载完成");
-                UpdateNavButtons(WebView.CanGoBack, WebView.CanGoForward);
+            public string Icon { get; set; } = "";
+            public string Title { get; set; } = "";
+            public string Hint { get; set; } = "";
+            public string Keywords { get; set; } = ""; // 中文功能附带拼音/英文关键词
+            public Action? Action;
+            public string? TerminalCommand; // 非空则走终端命令管道
 
-                if (_currentTab != null && WebView.CoreWebView2 != null)
+            public bool Match(string lowerQuery) =>
+                Title.ToLowerInvariant().Contains(lowerQuery) ||
+                Hint.ToLowerInvariant().Contains(lowerQuery) ||
+                Keywords.ToLowerInvariant().Contains(lowerQuery);
+        }
+
+        private readonly ObservableCollection<PaletteItem> _paletteItems = new();
+
+        private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            // 焦点在 WPF 控件上时的 Ctrl+K(焦点在网页内时由加速器事件处理)
+            if (e.Key == Key.K && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                TogglePalette();
+                e.Handled = true;
+            }
+        }
+
+        // WebView2 内的 Ctrl+K 由注入脚本通过 WebMessage 转发(见 InitTabAsync)
+
+        private PaletteOverlayWindow? _paletteWindow;
+
+        private void EnsurePaletteWindow()
+        {
+            if (_paletteWindow != null) return;
+            _paletteWindow = new PaletteOverlayWindow();
+            _paletteWindow.QueryChanged += RefreshPaletteItems;
+            _paletteWindow.ItemActivated += item => { if (item is PaletteItem it) ExecuteItem(it); };
+            _paletteWindow.Dismissed += () => { try { _currentTab?.WebView?.Focus(); } catch { } };
+            _paletteWindow.BindItems(_paletteItems);
+        }
+
+        // 处理页面发来的消息: Ctrl+K 的 shine://palette 字符串 + about 页的 JSON 命令
+        private void HandleWebMessage(Microsoft.Web.WebView2.Core.CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            try
+            {
+                string raw = e.TryGetWebMessageAsString();
+                if (string.IsNullOrEmpty(raw)) return;
+
+                // 旧协议: Ctrl+K
+                if (raw == "shine://palette")
                 {
-                    string title = WebView.CoreWebView2.DocumentTitle;
-                    if (!string.IsNullOrEmpty(title))
-                    {
-                        _currentTab.Title = title;
-                        UpdateTabList();
-                    }
+                    Dispatcher.BeginInvoke(new Action(TogglePalette));
+                    return;
                 }
+
+                // 新协议: JSON {"cmd":"terminal"}  (来自 about 页面)
+                string cmd = null;
+                if (raw.StartsWith("{"))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(raw);
+                        if (doc.RootElement.TryGetProperty("cmd", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String)
+                            cmd = p.GetString();
+                    }
+                    catch { }
+                }
+                if (string.IsNullOrEmpty(cmd)) return;
+
+                Dispatcher.BeginInvoke(new Action(() => DispatchAboutCommand(cmd)));
+            }
+            catch { }
+        }
+
+        private void DispatchAboutCommand(string cmd)
+        {
+            var tab = _currentTab;
+            switch (cmd)
+            {
+                case "terminal": LaunchSystemTerminal(); break;
+                case "palette": TogglePalette(); break;
+                case "safe": if (tab != null) EnableSafeMode(tab); break;
+                case "dark": ToggleDarkMode(); break;
+                case "game": NavigateToUrl("shine://game"); break;
+                case "plugins": NavigateToUrl("shine://plugins"); break;
+                case "settings": SettingsButton_Click(this, new RoutedEventArgs()); break;
+                case "newtab": NewTab_Click(this, new RoutedEventArgs()); break;
+                case "home": NavigateToUrl("shine://home"); break;
+                case "chrome": NavigateToUrl("shine://chrome"); break;
+                case "refresh":
+                    if (tab?.WebView?.CoreWebView2 != null)
+                        try { tab.WebView.CoreWebView2.Reload(); } catch { }
+                    break;
+                case "copyurl":
+                    if (tab != null)
+                    {
+                        try { Clipboard.SetText(tab.Url ?? ""); UpdateStatusText("已复制网址"); }
+                        catch { UpdateStatusText("复制失败"); }
+                    }
+                    break;
+                default: break;
+            }
+        }
+
+        private void TogglePalette()
+        {
+            if (_paletteWindow?.IsVisible == true) ClosePalette();
+            else OpenPalette();
+        }
+
+        private void OpenPalette()
+        {
+            EnsurePaletteWindow();
+            _paletteWindow!.ApplyTheme(_settings.DarkMode);
+            RefreshPaletteItems("");
+            _paletteWindow.ResetQuery();
+            _paletteWindow.ShowOver(this);
+        }
+
+        private void ClosePalette() => _paletteWindow?.Dismiss();
+
+        private void UpdatePalettePosition()
+        {
+            if (_paletteWindow?.IsVisible == true) _paletteWindow.FitTo(this);
+        }
+
+        private void RefreshPaletteItems(string query)
+        {
+            _paletteItems.Clear();
+            string q = query.Trim();
+
+            if (q.StartsWith(">"))
+            {
+                // '>' 前缀: 直通系统终端同一套命令处理器
+                string cmd = q.Substring(1).Trim();
+                _paletteItems.Add(new PaletteItem
+                {
+                    Icon = "⌨",
+                    Title = string.IsNullOrEmpty(cmd) ? "输入终端命令, 如 >PS / >SAFE / >CREAT WEB 'URL'" : $"终端: {cmd}",
+                    Hint = "回车执行",
+                    TerminalCommand = cmd
+                });
             }
             else
             {
-                UpdateStatusText($"加载失败: {e.WebErrorStatus}");
-            }
-        }
-
-        private void CoreWebView2_DownloadStarting(object? sender, CoreWebView2DownloadStartingEventArgs e)
-        {
-            string fileName = System.IO.Path.GetFileName(e.DownloadOperation.ResultFilePath);
-
-            Dispatcher.Invoke(() =>
-            {
-                DownloadStatus.Text = $"下载: {fileName}";
-            });
-
-            e.DownloadOperation.StateChanged += (s, args) =>
-            {
-                Dispatcher.Invoke(() =>
+                string lower = q.ToLowerInvariant();
+                foreach (var it in BuildStaticItems())
                 {
-                    var downloadState = e.DownloadOperation.State;
-                    if (downloadState == CoreWebView2DownloadState.Completed)
+                    if (lower.Length == 0 || it.Match(lower)) _paletteItems.Add(it);
+                }
+                // 动态项: 已打开的标签, 按标题/网址匹配
+                foreach (var t in _tabs)
+                {
+                    if (lower.Length == 0 || t.Title.ToLowerInvariant().Contains(lower) || t.Url.ToLowerInvariant().Contains(lower))
                     {
-                        DownloadStatus.Text = $"已下载: {fileName}";
+                        var tab = t;
+                        _paletteItems.Add(new PaletteItem { Icon = "▣", Title = $"切换到: {t.Title}", Hint = t.Url, Action = () => SwitchToTab(tab) });
                     }
-                    else if (downloadState == CoreWebView2DownloadState.InProgress)
-                    {
-                        DownloadStatus.Text = $"下载中: {fileName}";
-                    }
-                    else if (downloadState == CoreWebView2DownloadState.Interrupted)
-                    {
-                        DownloadStatus.Text = "下载中断";
-                    }
+                }
+                // 兜底: 任何输入都可以直接搜索/打开
+                if (q.Length > 0)
+                {
+                    _paletteItems.Add(new PaletteItem { Icon = "🔍", Title = $"搜索或打开 \"{q}\"", Hint = "回车前往", Action = () => NavigateToUrl(q) });
+                }
+            }
+            _paletteWindow?.ResetSelection();
+        }
+
+        private List<PaletteItem> BuildStaticItems()
+        {
+            return new List<PaletteItem>
+            {
+                new() { Icon = "⌂", Title = "打开主页", Keywords = "home zhuye", Hint = "shine://home", Action = () => NavigateToUrl("shine://home") },
+                new() { Icon = "⚙", Title = "打开设置", Keywords = "settings shezhi", Hint = "shine://settings", Action = () => NavigateToUrl("shine://settings") },
+                new() { Icon = "🎮", Title = "跑酷游戏", Keywords = "game youxi paoku", Hint = "shine://game", Action = () => NavigateToUrl("shine://game") },
+                new() { Icon = "🧩", Title = "插件管理", Keywords = "plugins chajian", Hint = "shine://plugins", Action = () => NavigateToUrl("shine://plugins") },
+                new() { Icon = "ℹ", Title = "关于浏览器", Keywords = "about version guanyu", Hint = "shine://chrome", Action = () => NavigateToUrl("shine://chrome") },
+                new() { Icon = "✦", Title = "关于 / 控制台", Keywords = "about console aboutpage", Hint = "shine://about", Action = () => NavigateToUrl("shine://about") },
+                new() { Icon = "⌨", Title = "打开系统终端", Keywords = "terminal cmd powershell zhongduan", Hint = "shine://terminal", Action = () => LaunchSystemTerminal() },
+                new() { Icon = "＋", Title = "新建标签", Keywords = "new tab xinjian biaoqian", Action = () => CreateNewTab(_homeUrl) },
+                new() { Icon = "✕", Title = "关闭当前标签", Keywords = "close tab guanbi", Action = () => { if (_currentTab != null) CloseTab(_currentTab); } },
+                new() { Icon = "⟳", Title = "刷新页面", Keywords = "refresh reload shuaxin", Action = () => { try { _currentTab?.WebView?.CoreWebView2?.Reload(); } catch { } } },
+                new() { Icon = "⧉", Title = "复制当前网址", Keywords = "copy url fuzhi wangzhi", Action = () => { try { if (!string.IsNullOrEmpty(_currentTab?.Url)) Clipboard.SetText(_currentTab.Url); } catch { } } },
+                new() { Icon = _settings.DarkMode ? "☀" : "🌙", Title = _settings.DarkMode ? "切换为浅色模式" : "切换为深色模式", Keywords = "dark light theme shense qianse", Hint = "自动重启", Action = ToggleDarkMode },
+                new() { Icon = "🛡", Title = _safeMode ? "关闭安全模式" : "开启安全模式", Keywords = "safe unsafe anquan", Action = () => { _safeMode = !_safeMode; UpdateStatusText(_safeMode ? "安全模式已启动" : "已切换到原版模式"); } },
+            };
+        }
+
+        private void ToggleDarkMode()
+        {
+            _settings.DarkMode = !_settings.DarkMode;
+            SaveSettings();
+            ApplyTheme();
+            RestartWithSession(); // 网页强制暗色需进程级参数, 带会话重启
+        }
+
+        private void ExecuteItem(PaletteItem it)
+        {
+            ClosePalette();
+            if (it.TerminalCommand != null)
+            {
+                if (!string.IsNullOrWhiteSpace(it.TerminalCommand)) _ = HandleTerminalCommandAsync(it.TerminalCommand);
+                else LaunchSystemTerminal();
+                return;
+            }
+            it.Action?.Invoke();
+        }
+
+        // ===================== 内置页面内容 =====================
+        private const string SafeModeHtml = @"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            color: white;
+        }
+        .container {
+            text-align: center;
+            padding: 40px;
+            background: rgba(255,255,255,0.1);
+            border-radius: 20px;
+        }
+        h1 { font-size: 48px; margin-bottom: 10px; color: #00ff88; }
+        .status { font-size: 20px; opacity: 0.9; margin-top: 10px; }
+        .info { font-size: 14px; opacity: 0.7; margin-top: 20px; text-align: left; }
+        .rule { margin: 8px 0; padding: 8px; background: rgba(0,0,0,0.2); border-radius: 8px; }
+    </style>
+</head>
+<body>
+    <div class='container'>
+        <h1>安全模式</h1>
+        <div class='status'>已启用</div>
+        <div class='info'>
+            <div class='rule'>✓ 仅允许访问 .com 和 .cn 结尾的网站</div>
+            <div class='rule'>✓ 仅允许使用 Bing 搜索</div>
+            <div class='rule'>✓ 名言显示已禁用</div>
+        </div>
+    </div>
+</body>
+</html>";
+
+        private const string DefaultModeHtml = @"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+        }
+        .container {
+            text-align: center;
+            padding: 40px;
+            background: rgba(255,255,255,0.1);
+            border-radius: 20px;
+        }
+        h1 { font-size: 48px; margin-bottom: 10px; color: #00ff88; }
+        .status { font-size: 20px; opacity: 0.9; margin-top: 10px; }
+        .info { font-size: 16px; opacity: 0.8; margin-top: 15px; }
+    </style>
+</head>
+<body>
+    <div class='container'>
+        <h1>原版模式</h1>
+        <div class='status'>已启用</div>
+        <div class='info'>安全限制已解除<br>所有网站均可访问</div>
+    </div>
+</body>
+</html>";
+
+        private const string BlockedHtml = @"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background: linear-gradient(135deg, #2d1f1f 0%, #1a1a2e 100%);
+            color: white;
+        }
+        .container {
+            text-align: center;
+            padding: 40px;
+            background: rgba(255,255,255,0.1);
+            border-radius: 20px;
+        }
+        h1 { font-size: 36px; color: #ff4444; }
+        .info { font-size: 18px; opacity: 0.8; margin-top: 15px; }
+    </style>
+</head>
+<body>
+    <div class='container'>
+        <h1>已被安全模式拦截</h1>
+        <div class='info'>仅允许访问 .com 和 .cn 结尾的网站<br>输入 default:// 可退出安全模式</div>
+    </div>
+</body>
+</html>";
+
+        // 终端 PowerShell 脚本(由 EnsureTerminalScript 写入 AppData 后运行)
+        private const string TerminalPs1 = @"
+$Host.UI.RawUI.WindowTitle = 'Shine Terminal'
+Clear-Host
+Write-Host 'SHINE TERMINAL (PowerShell)' -ForegroundColor Cyan
+Write-Host '输入 HELP 查看命令, EXIT 退出' -ForegroundColor DarkGray
+function Send-Cmd([string]$c) {
+    try {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'ShineTerminal', [System.IO.Pipes.PipeDirection]::InOut)
+        $pipe.Connect(2000)
+        $sw = New-Object System.IO.StreamWriter($pipe)
+        $sw.AutoFlush = $true
+        $sr = New-Object System.IO.StreamReader($pipe)
+        $sw.WriteLine($c)
+        $resp = $sr.ReadToEnd()
+        $pipe.Close()
+        return $resp
+    } catch {
+        return '[错误] 无法连接到浏览器, 请确认 Shine Browser 正在运行'
+    }
+}
+while ($true) {
+    $cmd = Read-Host 'shine'
+    $t = $cmd.Trim()
+    if ($t -eq '') { continue }
+    $lc = $t.ToLower()
+    if ($lc -eq 'exit') { break }
+    if ($lc -eq 'clear') { Clear-Host; continue }
+    $r = Send-Cmd $t
+    if ($r) { Write-Host $r -ForegroundColor Green }
+}
+";
+
+        private const string GameHtml = @"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='UTF-8'>
+    <style>
+        * { margin: 0; padding: 0; }
+        body {
+            background: #1a1a2e;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: Arial, sans-serif;
+        }
+        #gameCanvas {
+            background: #0f3460;
+            border-radius: 10px;
+            box-shadow: 0 0 30px rgba(0,255,136,0.3);
+        }
+        #scoreBoard {
+            color: #00ff88;
+            font-size: 24px;
+            margin-bottom: 15px;
+            text-shadow: 0 0 10px #00ff88;
+        }
+        #instructions {
+            color: #888;
+            margin-top: 15px;
+            font-size: 14px;
+        }
+    </style>
+</head>
+<body>
+    <div id='scoreBoard'>得分: <span id='score'>0</span> | 最高: <span id='highScore'>0</span></div>
+    <canvas id='gameCanvas' width='700' height='350'></canvas>
+    <div id='instructions'>按 空格键 或 点击屏幕 跳跃</div>
+
+    <script>
+        var canvas = document.getElementById('gameCanvas');
+        var ctx = canvas.getContext('2d');
+        var scoreEl = document.getElementById('score');
+        var highScoreEl = document.getElementById('highScore');
+
+        var score = 0;
+        var highScore = parseInt(localStorage.getItem('shineHighScore')) || 0;
+        var isPlaying = false;
+        var gameOver = false;
+        var animId;
+
+        highScoreEl.textContent = highScore;
+
+        var player = {
+            x: 80,
+            y: 280,
+            w: 35,
+            h: 45,
+            vy: 0,
+            jumpPower: -13,
+            gravity: 0.55,
+            grounded: true
+        };
+
+        var obstacles = [];
+        var particles = [];
+        var frame = 0;
+        var speed = 5;
+
+        function drawPlayer() {
+            ctx.fillStyle = '#00ff88';
+            ctx.fillRect(player.x, player.y, player.w, player.h);
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(player.x + 6, player.y + 8, 6, 6);
+            ctx.fillRect(player.x + 20, player.y + 8, 6, 6);
+        }
+
+        function drawObstacle(o) {
+            ctx.fillStyle = o.color;
+            ctx.fillRect(o.x, o.y, o.w, o.h);
+            ctx.fillStyle = 'rgba(255,255,255,0.3)';
+            ctx.fillRect(o.x + 3, o.y + 3, o.w - 6, 4);
+        }
+
+        function drawParticle(p) {
+            ctx.globalAlpha = p.life;
+            ctx.fillStyle = p.color;
+            ctx.fillRect(p.x, p.y, p.size, p.size);
+            ctx.globalAlpha = 1;
+        }
+
+        function spawnParticles(x, y) {
+            for (var i = 0; i < 8; i++) {
+                particles.push({
+                    x: x,
+                    y: y,
+                    vx: (Math.random() - 0.5) * 6,
+                    vy: (Math.random() - 0.5) * 6,
+                    size: Math.random() * 5 + 2,
+                    color: ['#00ff88', '#ff0080', '#00d9ff'][Math.floor(Math.random() * 3)],
+                    life: 1
                 });
-            };
-        }
-
-        private string GetSearchUrl(string query)
-        {
-            return _searchEngine switch
-            {
-                "baidu" => $"https://www.baidu.com/s?wd={Uri.EscapeDataString(query)}",
-                "google" => $"https://www.google.cn/search?q={Uri.EscapeDataString(query)}",
-                _ => $"https://www.bing.com/search?q={Uri.EscapeDataString(query)}"
-            };
-        }
-
-        private void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
-        {
-            e.Handled = true;
-            if (!string.IsNullOrEmpty(e.Uri))
-            {
-                NavigateToUrl(e.Uri);
             }
         }
 
-        private void CoreWebView2_ProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e)
-        {
-            UpdateStatusText("浏览器进程崩溃，正在重新初始化...");
-            _webViewInitialized = false;
-            Task.Run(async () =>
-            {
-                await Task.Delay(500);
-                Dispatcher.Invoke(() => MainWindow_Loaded(this, new RoutedEventArgs()));
-            });
+        function updateParticles() {
+            for (var i = particles.length - 1; i >= 0; i--) {
+                var p = particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.life -= 0.04;
+                if (p.life <= 0) particles.splice(i, 1);
+            }
         }
 
-        private void CoreWebView2_DOMContentLoaded(object? sender, CoreWebView2DOMContentLoadedEventArgs e)
-        {
-            string script = @"
-                (function() {
-                    var quotes = [
-                                '所谓无底深渊，下去也是前程万里。',
+        function drawParticles() {
+            for (var i = 0; i < particles.length; i++) {
+                drawParticle(particles[i]);
+            }
+        }
+
+        function jump() {
+            if (player.grounded && isPlaying && !gameOver) {
+                player.vy = player.jumpPower;
+                player.grounded = false;
+                spawnParticles(player.x + player.w / 2, player.y + player.h);
+            }
+        }
+
+        function startGame() {
+            score = 0;
+            gameOver = false;
+            isPlaying = true;
+            obstacles = [];
+            particles = [];
+            player.y = 280;
+            player.vy = 0;
+            player.grounded = true;
+            frame = 0;
+            speed = 5;
+            scoreEl.textContent = '0';
+            if (animId) cancelAnimationFrame(animId);
+            gameLoop();
+        }
+
+        function gameLoop() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            ctx.fillStyle = '#2d2d44';
+            ctx.fillRect(0, 300, canvas.width, 50);
+            ctx.strokeStyle = '#00ff88';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.moveTo(0, 300);
+            ctx.lineTo(canvas.width, 300);
+            ctx.stroke();
+
+            if (isPlaying && !gameOver) {
+                frame++;
+                if (frame % 90 === 0) {
+                    var colors = ['#ff0080', '#00d9ff', '#ffaa00'];
+                    obstacles.push({
+                        x: canvas.width,
+                        y: 300 - (Math.random() * 40 + 30),
+                        w: 25,
+                        h: Math.random() * 40 + 30,
+                        color: colors[Math.floor(Math.random() * colors.length)]
+                    });
+                }
+
+                for (var i = obstacles.length - 1; i >= 0; i--) {
+                    obstacles[i].x -= speed;
+                    if (obstacles[i].x + obstacles[i].w < 0) {
+                        obstacles.splice(i, 1);
+                        score++;
+                        scoreEl.textContent = score;
+                        if (score % 20 === 0) speed += 0.5;
+                    }
+                }
+
+                player.vy += player.gravity;
+                player.y += player.vy;
+                if (player.y >= 280) {
+                    player.y = 280;
+                    player.vy = 0;
+                    player.grounded = true;
+                }
+
+                for (var j = 0; j < obstacles.length; j++) {
+                    var o = obstacles[j];
+                    if (player.x < o.x + o.w &&
+                        player.x + player.w > o.x &&
+                        player.y < o.y + o.h &&
+                        player.y + player.h > o.y) {
+                        gameOver = true;
+                        spawnParticles(player.x + player.w / 2, player.y + player.h / 2);
+                        if (score > highScore) {
+                            highScore = score;
+                            localStorage.setItem('shineHighScore', highScore);
+                            highScoreEl.textContent = highScore;
+                        }
+                    }
+                }
+
+                if (frame % 5 === 0 && !player.grounded) {
+                    spawnParticles(player.x + player.w / 2, player.y + player.h);
+                }
+            }
+
+            for (var k = 0; k < obstacles.length; k++) {
+                drawObstacle(obstacles[k]);
+            }
+
+            drawParticles();
+            updateParticles();
+            drawPlayer();
+
+            if (gameOver) {
+                ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#ff0080';
+                ctx.font = 'bold 48px Arial';
+                ctx.textAlign = 'center';
+                ctx.fillText('GAME OVER', canvas.width / 2, 150);
+                ctx.fillStyle = '#fff';
+                ctx.font = '24px Arial';
+                ctx.fillText('得分: ' + score + '  |  最高: ' + highScore, canvas.width / 2, 200);
+                ctx.fillStyle = '#00ff88';
+                ctx.font = '18px Arial';
+                ctx.fillText('点击或按空格重新开始', canvas.width / 2, 260);
+            }
+
+            animId = requestAnimationFrame(gameLoop);
+        }
+
+        document.addEventListener('keydown', function(e) {
+            if (e.code === 'Space') {
+                e.preventDefault();
+                if (!isPlaying || gameOver) startGame();
+                else jump();
+            }
+        });
+
+        canvas.addEventListener('click', function() {
+            if (!isPlaying || gameOver) startGame();
+            else jump();
+        });
+
+        gameLoop();
+    </script>
+</body>
+</html>";
+
+        // 页面注入:名言气泡(安全模式下不注入)
+        private const string QuotesScript = @"
+(function() {
+    var quotes = [
+                '所谓无底深渊，下去也是前程万里。',
 '身在井隅，心向星光；眼里有诗，自在远方。',
 '万物皆有裂痕，那是光照进来的地方。',
 '既然无处可逃，不如喜悦；既然没有净土，不如静心；既然没有如愿，不如释然。',
@@ -843,778 +2227,28 @@ namespace SimpleBrowser
 '巧言令色，鲜矣仁。',
 '刚、毅、木、讷，近仁。',
 '有德者必有言，有言者不必有德；仁者必有勇，勇者不必有仁。',
-                    ];
-                    var p = document.createElement('p');
-                    p.textContent = quotes[Math.floor(Math.random() * quotes.length)];
-                    p.style.cssText = 'position:fixed;bottom:10px;right:10px;background:#00ff88;color:#000;padding:8px 16px;border-radius:20px;font-family:Arial;font-size:14px;z-index:999999;box-shadow:0 4px 12px rgba(0,0,0,0.3);max-width:300px;text-align:center;';
-                    document.body.appendChild(p);
-                    setInterval(function() {
-                        p.textContent = quotes[Math.floor(Math.random() * quotes.length)];
-                    }, 60000);
-                })();
-            ";
-            
-            string pluginScripts = GetPluginScripts();
-            if (!string.IsNullOrEmpty(pluginScripts))
-            {
-                script = script.Replace("})();", "})();\n" + pluginScripts);
-            }
-            
-            WebView.CoreWebView2.ExecuteScriptAsync(script);
-        }
-
-        private void NavigateToUrl(string url)
-        {
-            if (string.IsNullOrWhiteSpace(url) || WebView.CoreWebView2 == null) return;
-
-            string trimmedUrl = url.Trim();
-
-            if (trimmedUrl.StartsWith("safe://"))
-            {
-                _safeMode = true;
-                if (!WebView.CoreWebView2.Source.StartsWith("data:text/html"))
-                {
-                    string safeHtml = @"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            color: white;
-        }
-        .container {
-            text-align: center;
-            padding: 40px;
-            background: rgba(255,255,255,0.1);
-            border-radius: 20px;
-            backdrop-filter: blur(10px);
-        }
-        h1 { font-size: 48px; margin-bottom: 10px; color: #00ff88; }
-        .status { font-size: 20px; opacity: 0.9; margin-top: 10px; }
-        .info { font-size: 14px; opacity: 0.7; margin-top: 20px; text-align: left; }
-        .rule { margin: 8px 0; padding: 8px; background: rgba(0,0,0,0.2); border-radius: 8px; }
-    </style>
-</head>
-<body>
-    <div class='container'>
-        <h1>安全模式</h1>
-        <div class='status'>已启用</div>
-        <div class='info'>
-            <div class='rule'>✓ 仅允许访问 .com 和 .cn 结尾的网站</div>
-            <div class='rule'>✓ 仅允许使用 Bing 搜索</div>
-            <div class='rule'>✓ 名言显示已禁用</div>
-        </div>
-    </div>
-</body>
-</html>";
-                    WebView.CoreWebView2.NavigateToString(safeHtml);
-                    UpdateStatusText("安全模式已启动");
-                }
-                return;
-            }
-            
-            if (trimmedUrl.StartsWith("default://") || (trimmedUrl.StartsWith("shine://") && trimmedUrl.Replace("shine://","").Trim() == "default"))
-            {
-                _safeMode = false;
-                string defaultHtml = @"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-        }
-        .container {
-            text-align: center;
-            padding: 40px;
-            background: rgba(255,255,255,0.1);
-            border-radius: 20px;
-            backdrop-filter: blur(10px);
-        }
-        h1 { font-size: 48px; margin-bottom: 10px; color: #00ff88; }
-        .status { font-size: 20px; opacity: 0.9; margin-top: 10px; }
-        .info { font-size: 16px; opacity: 0.8; margin-top: 15px; }
-    </style>
-</head>
-<body>
-    <div class='container'>
-        <h1>原版模式</h1>
-        <div class='status'>已启用</div>
-        <div class='info'>安全限制已解除<br>所有网站均可访问</div>
-    </div>
-</body>
-</html>";
-                WebView.CoreWebView2.NavigateToString(defaultHtml);
-                UpdateStatusText("已切换到原版模式");
-                return;
-            }
-            
-            if (trimmedUrl.Replace("shine://","").Trim() == "plugins")
-            {
-                var plugins = LoadPlugins();
-                var pluginListHtml = new System.Text.StringBuilder();
-                pluginListHtml.Append(@"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        body { font-family: Arial, sans-serif; background: #1a1a2e; color: white; padding: 20px; }
-        .container { max-width: 800px; margin: 0 auto; }
-        h1 { color: #00ff88; text-align: center; }
-        .plugin { background: rgba(255,255,255,0.1); padding: 15px; margin: 10px 0; border-radius: 10px; }
-        .plugin h3 { color: #00d9ff; margin: 0 0 5px 0; }
-        .plugin p { color: #888; margin: 5px 0; }
-        .plugin .enabled { color: #00ff88; }
-        .plugin .disabled { color: #ff4444; }
-        .plugin .author { font-size: 12px; color: #666; }
-        .tip { text-align: center; color: #666; margin-top: 20px; font-size: 14px; }
-    </style>
-</head>
-<body>
-    <div class='container'>
-        <h1>插件管理</h1>");
-                
-                if (plugins.Count == 0)
-                {
-                    pluginListHtml.Append("<p style='text-align:center;color:#888;'>暂无插件</p>");
-                }
-                else
-                {
-                    foreach (var plugin in plugins)
-                    {
-                        string status = plugin.Enabled ? "<span class='enabled'>已启用</span>" : "<span class='disabled'>已禁用</span>";
-                        pluginListHtml.Append($@"
-                        <div class='plugin'>
-                            <h3>{System.Web.HttpUtility.HtmlEncode(plugin.Name)} {status}</h3>
-                            <p>{System.Web.HttpUtility.HtmlEncode(plugin.Description)}</p>
-                            <p class='author'>版本: {plugin.Version} | 作者: {System.Web.HttpUtility.HtmlEncode(plugin.Author)}</p>
-                        </div>");
-                    }
-                }
-                
-                pluginListHtml.Append(@"
-        <div class='tip'>
-            插件目录: %APPDATA%\OrwtreeApps\Shine\plugins<br>
-            每个插件是一个文件夹，包含 manifest.json 文件
-        </div>
-    </div>
-</body>
-</html>");
-                WebView.CoreWebView2.NavigateToString(pluginListHtml.ToString());
-                UpdateStatusText("插件列表");
-                return;
-            }
-            
-            if (_safeMode)
-            {
-                bool isAllowed = trimmedUrl.EndsWith(".com", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmedUrl.EndsWith(".cn", StringComparison.OrdinalIgnoreCase) ||
-                                 trimmedUrl.StartsWith("data:text/html") ||
-                                 trimmedUrl.StartsWith("about:blank");
-                
-                if (!isAllowed)
-                {
-                    string blockedHtml = @"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #2d1f1f 0%, #1a1a2e 100%);
-            color: white;
-        }
-        .container {
-            text-align: center;
-            padding: 40px;
-            background: rgba(255,255,255,0.1);
-            border-radius: 20px;
-        }
-        h1 { font-size: 36px; color: #ff4444; }
-        .info { font-size: 18px; opacity: 0.8; margin-top: 15px; }
-    </style>
-</head>
-<body>
-    <div class='container'>
-        <h1>安全模式已禁用</h1>
-        <div class='info'>该网站已被安全模式拦截<br>仅允许访问 .com 和 .cn 结尾的网站</div>
-    </div>
-</body>
-</html>";
-                    WebView.CoreWebView2.NavigateToString(blockedHtml);
-                    UpdateStatusText("安全模式已禁用：仅允许 .com/.cn 域名");
-                    return;
-                }
-            }
-            
-            if (trimmedUrl.StartsWith("shine://"))
-            {
-                string path = trimmedUrl.Replace("shine://", "").Trim();
-                if (string.IsNullOrEmpty(path) || path == "home")
-                {
-                    string home = _homeUrl;
-                    if (string.IsNullOrEmpty(home)) home = "https://www.bing.com";
-                    try
-                    {
-                        UpdateStatusText("加载中...");
-                        WebView.CoreWebView2.Navigate(home);
-                    }
-                    catch (Exception ex)
-                    {
-                        UpdateStatusText($"导航失败: {ex.Message}");
-                    }
-                    return;
-                }
-                else if (path == "settings")
-                {
-                    Dispatcher.Invoke(() => SettingsButton_Click(new object(), new RoutedEventArgs()));
-                    return;
-                }
-                else if (path == "safe")
-                {
-                    _safeMode = true;
-                    string safeHtml = @"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            color: white;
-        }
-        .container {
-            text-align: center;
-            padding: 40px;
-            background: rgba(255,255,255,0.1);
-            border-radius: 20px;
-            backdrop-filter: blur(10px);
-        }
-        h1 { font-size: 48px; margin-bottom: 10px; color: #00ff88; }
-        .status { font-size: 20px; opacity: 0.9; margin-top: 10px; }
-        .info { font-size: 14px; opacity: 0.7; margin-top: 20px; }
-    </style>
-</head>
-<body>
-    <div class='container'>
-        <h1>安全模式</h1>
-        <div class='status'>已启动</div>
-        <div class='info'>名言显示已禁用<br>自定义页面保持可用</div>
-    </div>
-</body>
-</html>";
-                    WebView.CoreWebView2.NavigateToString(safeHtml);
-                    UpdateStatusText("安全模式已启动");
-                    return;
-                }
-                else if (path == "dev")
-                {
-                    Dispatcher.Invoke(() =>
-                    {
-                        var passwordBox = new System.Windows.Controls.PasswordBox();
-                        passwordBox.Width = 200;
-                        passwordBox.Margin = new Thickness(0, 10, 0, 10);
-
-                        var panel = new StackPanel();
-                        panel.Children.Add(new System.Windows.Controls.TextBlock { Text = "请输入开发者密码:", Margin = new Thickness(0, 0, 0, 5) });
-                        panel.Children.Add(passwordBox);
-
-                        var dialog = new Window
-                        {
-                            Title = "开发者模式",
-                            Content = panel,
-                            Width = 280,
-                            Height = 150,
-                            WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                            ResizeMode = ResizeMode.NoResize
-                        };
-
-                        var okButton = new System.Windows.Controls.Button { Content = "确定", Width = 80, Margin = new Thickness(0, 10, 0, 0) };
-                        okButton.Click += (s, e) => { dialog.DialogResult = true; };
-                        panel.Children.Add(okButton);
-
-                        if (dialog.ShowDialog() == true)
-                        {
-                            if (passwordBox.Password == "awa1234")
-                            {
-                                _devMode = true;
-                                UpdateStatusText("开发者模式已开启");
-                            }
-                            else
-                            {
-                                UpdateStatusText("密码错误");
-                            }
-                        }
-                    });
-                    return;
-                }
-                else if (path == "chrome")
-                {
-                    try
-                    {
-                        string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
-                        string html = $@"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        body {{
-            font-family: Arial, sans-serif;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-        }}
-        .container {{
-            text-align: center;
-            padding: 40px;
-            background: rgba(255,255,255,0.1);
-            border-radius: 20px;
-            backdrop-filter: blur(10px);
-        }}
-        h1 {{
-            font-size: 48px;
-            margin-bottom: 10px;
-        }}
-        .version {{
-            font-size: 24px;
-            opacity: 0.9;
-        }}
-        .label {{
-            font-size: 14px;
-            opacity: 0.7;
-            margin-top: 20px;
-        }}
-    </style>
-</head>
-<body>
-    <div class='container'>
-        <h1>Chrome Version</h1>
-        <div class='version'>{version}</div>
-    </div>
-</body>
-</html>";
-                        WebView.CoreWebView2.NavigateToString(html);
-                    }
-                    catch (Exception ex)
-                    {
-                        UpdateStatusText($"获取版本失败: {ex.Message}");
-                    }
-                    return;
-                }
-                else if (!string.IsNullOrEmpty(_settings.CustomPageName) && path == _settings.CustomPageName)
-                {
-                    if (!string.IsNullOrEmpty(_settings.CustomPageHtml))
-                    {
-                        try
-                        {
-                            UpdateStatusText("加载中...");
-                            WebView.CoreWebView2.NavigateToString(_settings.CustomPageHtml);
-                        }
-                        catch (Exception ex)
-                        {
-                            UpdateStatusText($"导航失败: {ex.Message}");
-                        }
-                    }
-                    else
-                    {
-                        UpdateStatusText("自定义页面内容未设置");
-                    }
-                    return;
-                }
-                else if (path == "game")
-                {
-                    try
-                    {
-                        UpdateStatusText("加载中...");
-                        string gameHtml = @"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset='UTF-8'>
-    <style>
-        * { margin: 0; padding: 0; }
-        body {
-            background: #1a1a2e;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            font-family: Arial, sans-serif;
-        }
-        #gameCanvas {
-            background: #0f3460;
-            border-radius: 10px;
-            box-shadow: 0 0 30px rgba(0,255,136,0.3);
-        }
-        #scoreBoard {
-            color: #00ff88;
-            font-size: 24px;
-            margin-bottom: 15px;
-            text-shadow: 0 0 10px #00ff88;
-        }
-        #instructions {
-            color: #888;
-            margin-top: 15px;
-            font-size: 14px;
-        }
-    </style>
-</head>
-<body>
-    <div id='scoreBoard'>得分: <span id='score'>0</span> | 最高: <span id='highScore'>0</span></div>
-    <canvas id='gameCanvas' width='700' height='350'></canvas>
-    <div id='instructions'>按 空格键 或 点击屏幕 跳跃</div>
-
-    <script>
-        var canvas = document.getElementById('gameCanvas');
-        var ctx = canvas.getContext('2d');
-        var scoreEl = document.getElementById('score');
-        var highScoreEl = document.getElementById('highScore');
-
-        var score = 0;
-        var highScore = parseInt(localStorage.getItem('shineHighScore')) || 0;
-        var isPlaying = false;
-        var gameOver = false;
-        var animId;
-
-        highScoreEl.textContent = highScore;
-
-        var player = {
-            x: 80,
-            y: 280,
-            w: 35,
-            h: 45,
-            vy: 0,
-            jumpPower: -13,
-            gravity: 0.55,
-            grounded: true
-        };
-
-        var obstacles = [];
-        var particles = [];
-        var frame = 0;
-        var speed = 5;
-
-        function drawPlayer() {
-            ctx.fillStyle = '#00ff88';
-            ctx.fillRect(player.x, player.y, player.w, player.h);
-            ctx.fillStyle = '#fff';
-            ctx.fillRect(player.x + 6, player.y + 8, 6, 6);
-            ctx.fillRect(player.x + 20, player.y + 8, 6, 6);
-        }
-
-        function drawObstacle(o) {
-            ctx.fillStyle = o.color;
-            ctx.fillRect(o.x, o.y, o.w, o.h);
-            ctx.fillStyle = 'rgba(255,255,255,0.3)';
-            ctx.fillRect(o.x + 3, o.y + 3, o.w - 6, 4);
-        }
-
-        function drawParticle(p) {
-            ctx.globalAlpha = p.life;
-            ctx.fillStyle = p.color;
-            ctx.fillRect(p.x, p.y, p.size, p.size);
-            ctx.globalAlpha = 1;
-        }
-
-        function spawnParticles(x, y) {
-            for (var i = 0; i < 8; i++) {
-                particles.push({
-                    x: x,
-                    y: y,
-                    vx: (Math.random() - 0.5) * 6,
-                    vy: (Math.random() - 0.5) * 6,
-                    size: Math.random() * 5 + 2,
-                    color: ['#00ff88', '#ff0080', '#00d9ff'][Math.floor(Math.random() * 3)],
-                    life: 1
-                });
-            }
-        }
-
-        function updateParticles() {
-            for (var i = particles.length - 1; i >= 0; i--) {
-                var p = particles[i];
-                p.x += p.vx;
-                p.y += p.vy;
-                p.life -= 0.04;
-                if (p.life <= 0) particles.splice(i, 1);
-            }
-        }
-
-        function drawParticles() {
-            for (var i = 0; i < particles.length; i++) {
-                drawParticle(particles[i]);
-            }
-        }
-
-        function jump() {
-            if (player.grounded && isPlaying && !gameOver) {
-                player.vy = player.jumpPower;
-                player.grounded = false;
-                spawnParticles(player.x + player.w / 2, player.y + player.h);
-            }
-        }
-
-        function startGame() {
-            score = 0;
-            gameOver = false;
-            isPlaying = true;
-            obstacles = [];
-            particles = [];
-            player.y = 280;
-            player.vy = 0;
-            player.grounded = true;
-            frame = 0;
-            speed = 5;
-            scoreEl.textContent = '0';
-            if (animId) cancelAnimationFrame(animId);
-            gameLoop();
-        }
-
-        function gameLoop() {
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-            ctx.fillStyle = '#2d2d44';
-            ctx.fillRect(0, 300, canvas.width, 50);
-            ctx.strokeStyle = '#00ff88';
-            ctx.lineWidth = 3;
-            ctx.beginPath();
-            ctx.moveTo(0, 300);
-            ctx.lineTo(canvas.width, 300);
-            ctx.stroke();
-
-            if (isPlaying && !gameOver) {
-                frame++;
-                if (frame % 90 === 0) {
-                    var colors = ['#ff0080', '#00d9ff', '#ffaa00'];
-                    obstacles.push({
-                        x: canvas.width,
-                        y: 300 - (Math.random() * 40 + 30),
-                        w: 25,
-                        h: Math.random() * 40 + 30,
-                        color: colors[Math.floor(Math.random() * colors.length)]
-                    });
-                }
-
-                for (var i = obstacles.length - 1; i >= 0; i--) {
-                    obstacles[i].x -= speed;
-                    if (obstacles[i].x + obstacles[i].w < 0) {
-                        obstacles.splice(i, 1);
-                        score++;
-                        scoreEl.textContent = score;
-                        if (score % 20 === 0) speed += 0.5;
-                    }
-                }
-
-                player.vy += player.gravity;
-                player.y += player.vy;
-                if (player.y >= 280) {
-                    player.y = 280;
-                    player.vy = 0;
-                    player.grounded = true;
-                }
-
-                for (var j = 0; j < obstacles.length; j++) {
-                    var o = obstacles[j];
-                    if (player.x < o.x + o.w &&
-                        player.x + player.w > o.x &&
-                        player.y < o.y + o.h &&
-                        player.y + player.h > o.y) {
-                        gameOver = true;
-                        spawnParticles(player.x + player.w / 2, player.y + player.h / 2);
-                        if (score > highScore) {
-                            highScore = score;
-                            localStorage.setItem('shineHighScore', highScore);
-                            highScoreEl.textContent = highScore;
-                        }
-                    }
-                }
-
-                if (frame % 5 === 0 && !player.grounded) {
-                    spawnParticles(player.x + player.w / 2, player.y + player.h);
-                }
-            }
-
-            for (var k = 0; k < obstacles.length; k++) {
-                drawObstacle(obstacles[k]);
-            }
-
-            drawParticles();
-            updateParticles();
-            drawPlayer();
-
-            if (gameOver) {
-                ctx.fillStyle = 'rgba(0,0,0,0.7)';
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
-                ctx.fillStyle = '#ff0080';
-                ctx.font = 'bold 48px Arial';
-                ctx.textAlign = 'center';
-                ctx.fillText('GAME OVER', canvas.width / 2, 150);
-                ctx.fillStyle = '#fff';
-                ctx.font = '24px Arial';
-                ctx.fillText('得分: ' + score + '  |  最高: ' + highScore, canvas.width / 2, 200);
-                ctx.fillStyle = '#00ff88';
-                ctx.font = '18px Arial';
-                ctx.fillText('点击或按空格重新开始', canvas.width / 2, 260);
-            }
-
-            animId = requestAnimationFrame(gameLoop);
-        }
-
-        document.addEventListener('keydown', function(e) {
-            if (e.code === 'Space') {
-                e.preventDefault();
-                if (!isPlaying || gameOver) startGame();
-                else jump();
-            }
-        });
-
-        canvas.addEventListener('click', function() {
-            if (!isPlaying || gameOver) startGame();
-            else jump();
-        });
-
-        gameLoop();
-    </script>
-</body>
-</html>";
-                        WebView.CoreWebView2.NavigateToString(gameHtml);
-                    }
-                    catch (Exception ex)
-                    {
-                        UpdateStatusText($"导航失败: {ex.Message}");
-                    }
-                    return;
-                }
-                else
-                {
-                    try
-                    {
-                        UpdateStatusText("加载中...");
-                        WebView.CoreWebView2.NavigateToString("<html><body style='font-family:Arial;padding:40px;text-align:center;background:#f5f5f5'><h1>Shine Protocol</h1><p>Command: <b>" + path + "</b></p></body></html>");
-                    }
-                    catch (Exception ex)
-                    {
-                        UpdateStatusText($"导航失败: {ex.Message}");
-                    }
-                    return;
-                }
-            }
-            else if (trimmedUrl.StartsWith("file://"))
-            {
-            }
-            else if (!trimmedUrl.StartsWith("http://") && !trimmedUrl.StartsWith("https://"))
-            {
-                if (trimmedUrl.Contains(".") && !trimmedUrl.Contains(" "))
-                {
-                    trimmedUrl = "https://" + trimmedUrl;
-                }
-                else
-                {
-                    trimmedUrl = GetSearchUrl(trimmedUrl);
-                }
-            }
-
-            try
-            {
-                UpdateStatusText("加载中...");
-                WebView.CoreWebView2.Navigate(trimmedUrl);
-            }
-            catch (Exception ex)
-            {
-                UpdateStatusText($"导航失败: {ex.Message}");
-            }
-        }
-
-        private void AddressBar_KeyDown(object sender, KeyEventArgs e)
-        {
-            if (e.Key == Key.Enter)
-            {
-                e.Handled = true;
-                string input = AddressBar.Text;
-                UpdateStatusText($"正在访问: {input}");
-                NavigateToUrl(input);
-            }
-        }
-
-        private void BackButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (WebView.CanGoBack)
-            {
-                WebView.GoBack();
-            }
-        }
-
-        private void ForwardButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (WebView.CanGoForward)
-            {
-                WebView.GoForward();
-            }
-        }
-
-        private void RefreshButton_Click(object sender, RoutedEventArgs e)
-        {
-            WebView.Reload();
-        }
-
-        private void HomeButton_Click(object sender, RoutedEventArgs e)
-        {
-            NavigateToUrl(_homeUrl);
-        }
-
-        private void SettingsButton_Click(object sender, RoutedEventArgs e)
-        {
-            var settingsWindow = new SettingsWindow(_settings, _devMode);
-            settingsWindow.Owner = this;
-            if (settingsWindow.ShowDialog() == true)
-            {
-                _settings = settingsWindow.GetSettings();
-                _homeUrl = _settings.HomeUrl;
-                _searchEngine = _settings.SearchEngine;
-                _downloadFolder = _settings.DownloadPath;
-                SaveSettings();
-            }
-        }
+    ];
+    var p = document.createElement('p');
+    p.textContent = quotes[Math.floor(Math.random() * quotes.length)];
+    p.style.cssText = 'position:fixed;bottom:10px;right:10px;background:#00ff88;color:#000;padding:8px 16px;border-radius:20px;font-family:Arial;font-size:14px;z-index:999999;box-shadow:0 4px 12px rgba(0,0,0,0.3);max-width:300px;text-align:center;';
+    document.body.appendChild(p);
+    setInterval(function() {
+        p.textContent = quotes[Math.floor(Math.random() * quotes.length)];
+    }, 60000);
+})();
+";
     }
 
-    public class TabInfo
+    // ===================== 数据模型 =====================
+    public class BrowserTab
     {
         public int Id { get; set; }
         public string Title { get; set; } = "新标签";
         public string Url { get; set; } = "";
+        public bool IsInternalPage { get; set; }
+        public bool Ready { get; set; }
+        public string? PendingUrl { get; set; }
+        public WebView2? WebView { get; set; }
     }
 
     public class Settings
@@ -1623,9 +2257,13 @@ namespace SimpleBrowser
         public string SearchEngine { get; set; } = "bing";
         public string DownloadPath { get; set; } = "";
         public bool OpenHomeOnStart { get; set; } = true;
+        public bool DarkMode { get; set; } = false;
         public string CustomPageName { get; set; } = "custom";
         public string CustomPageHtml { get; set; } = "";
-        public List<string> EnabledPlugins { get; set; } = new List<string>();
+        // 开发者密码, 可在 settings.json 中修改
+        public string DevPassword { get; set; } = "awa1234";
+        // 插件默认全部启用, 只有在此列表中的被禁用
+        public List<string> DisabledPlugins { get; set; } = new List<string>();
     }
 
     public class PluginInfo

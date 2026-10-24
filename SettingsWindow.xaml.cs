@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 using Microsoft.Win32;
 using System.IO;
 using System.Text.Json;
@@ -16,6 +17,7 @@ namespace SimpleBrowser
             InitializeComponent();
             _settings = settings;
             _devMode = devMode;
+            ApplyTheme(_settings.DarkMode);
             LoadSettings();
             if (_devMode)
             {
@@ -30,6 +32,7 @@ namespace SimpleBrowser
                 ? System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), "Downloads")
                 : _settings.DownloadPath;
             OpenHomeCheckBox.IsChecked = _settings.OpenHomeOnStart;
+            DarkModeCheckBox.IsChecked = _settings.DarkMode;
 
             if (_devMode)
             {
@@ -103,7 +106,8 @@ namespace SimpleBrowser
                         if (plugin != null)
                         {
                             plugin.Name = Path.GetFileName(pluginFolder);
-                            bool isEnabled = _settings.EnabledPlugins.Contains(plugin.Name) || _settings.EnabledPlugins.Count == 0;
+                            // 默认启用, 仅在禁用列表中的插件显示为禁用
+                            bool isEnabled = !_settings.DisabledPlugins.Contains(plugin.Name);
                             string display = $"{(isEnabled ? "[✓]" : "[✗]")} {plugin.Name} v{plugin.Version} - {plugin.Description}";
                             var listItem = new ListBoxItem { Content = display, Tag = plugin.Name };
                             PluginListBox.Items.Add(listItem);
@@ -123,9 +127,9 @@ namespace SimpleBrowser
         {
             if (PluginListBox.SelectedItem is ListBoxItem selected && selected.Tag is string pluginName)
             {
-                if (!_settings.EnabledPlugins.Contains(pluginName))
+                // 启用 = 从禁用列表移除
+                if (_settings.DisabledPlugins.Remove(pluginName))
                 {
-                    _settings.EnabledPlugins.Add(pluginName);
                     LoadPlugins();
                 }
             }
@@ -135,9 +139,10 @@ namespace SimpleBrowser
         {
             if (PluginListBox.SelectedItem is ListBoxItem selected && selected.Tag is string pluginName)
             {
-                if (_settings.EnabledPlugins.Contains(pluginName))
+                // 禁用 = 加入禁用列表
+                if (!_settings.DisabledPlugins.Contains(pluginName))
                 {
-                    _settings.EnabledPlugins.Remove(pluginName);
+                    _settings.DisabledPlugins.Add(pluginName);
                     LoadPlugins();
                 }
             }
@@ -171,6 +176,7 @@ namespace SimpleBrowser
             _settings.HomeUrl = HomeUrlTextBox.Text.Trim();
             _settings.DownloadPath = DownloadPathTextBox.Text.Trim();
             _settings.OpenHomeOnStart = OpenHomeCheckBox.IsChecked == true;
+            _settings.DarkMode = DarkModeCheckBox.IsChecked == true;
 
             if (_devMode)
             {
@@ -185,6 +191,27 @@ namespace SimpleBrowser
 
             DialogResult = true;
             Close();
+        }
+
+        // 设置窗口自身主题(与主窗口同一套配色)
+        private void ApplyTheme(bool dark)
+        {
+            var palette = dark
+                ? new Dictionary<string, string>
+                {
+                    ["WinBgBrush"] = "#1B1E24", ["SPanelBrush"] = "#2B2F36", ["SBorderBrush"] = "#3A3E45",
+                    ["STextBrush"] = "#E5E7EB", ["SHoverBrush"] = "#383D46"
+                }
+                : new Dictionary<string, string>
+                {
+                    ["WinBgBrush"] = "#F5F5F7", ["SPanelBrush"] = "#FFFFFF", ["SBorderBrush"] = "#E0E0E0",
+                    ["STextBrush"] = "#333333", ["SHoverBrush"] = "#F5F5F5"
+                };
+            foreach (var kv in palette)
+            {
+                // XAML 画刷资源是冻结的, 整体替换而不是改 Color
+                Resources[kv.Key] = new SolidColorBrush((Color)ColorConverter.ConvertFromString(kv.Value));
+            }
         }
 
         private void CancelButton_Click(object sender, RoutedEventArgs e)

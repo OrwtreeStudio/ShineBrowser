@@ -1,0 +1,24 @@
+{
+  "name": "shinebrowser",
+  "version": "1.0.0",
+  "description": "一个简单易用的浏览器",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OrwtreeStudio/ShineBrowser.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/OrwtreeStudio/ShineBrowser/issues"
+  },
+  "homepage": "https://github.com/OrwtreeStudio/ShineBrowser#readme",
+  "dependencies": {
+    "pptxgenjs": "^4.0.1"
+  }
+}

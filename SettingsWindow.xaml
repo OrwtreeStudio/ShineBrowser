@@ -4,12 +4,19 @@
         Title="设置" Height="450" Width="500"
         WindowStartupLocation="CenterOwner"
         ResizeMode="NoResize"
-        Background="#F5F5F7">
+        Background="{DynamicResource WinBgBrush}">
     <Window.Resources>
+        <!-- 主题画刷: ApplyTheme() 运行时修改 -->
+        <SolidColorBrush x:Key="WinBgBrush" Color="#F5F5F7"/>
+        <SolidColorBrush x:Key="SPanelBrush" Color="#FFFFFF"/>
+        <SolidColorBrush x:Key="SBorderBrush" Color="#E0E0E0"/>
+        <SolidColorBrush x:Key="STextBrush" Color="#333333"/>
+        <SolidColorBrush x:Key="SHoverBrush" Color="#F5F5F5"/>
+
         <Style x:Key="SettingsLabel" TargetType="TextBlock">
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Foreground" Value="#333333"/>
+            <Setter Property="Foreground" Value="{DynamicResource STextBrush}"/>
             <Setter Property="Margin" Value="0,0,0,8"/>
         </Style>
 
@@ -17,10 +24,11 @@
             <Setter Property="Height" Value="36"/>
             <Setter Property="Padding" Value="10,8"/>
             <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="Foreground" Value="#333333"/>
-            <Setter Property="BorderBrush" Value="#E0E0E0"/>
+            <Setter Property="Background" Value="{DynamicResource SPanelBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource STextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CaretBrush" Value="{DynamicResource STextBrush}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="TextBox">
@@ -39,9 +47,9 @@
             <Setter Property="Height" Value="36"/>
             <Setter Property="Padding" Value="10,8"/>
             <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="Foreground" Value="#333333"/>
-            <Setter Property="BorderBrush" Value="#E0E0E0"/>
+            <Setter Property="Background" Value="{DynamicResource SPanelBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource STextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
         </Style>
 
@@ -50,7 +58,7 @@
             <Setter Property="Padding" Value="24,0"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
-            <Setter Property="Background" Value="#0078D4"/>
+            <Setter Property="Background" Value="#6366F1"/>
             <Setter Property="Foreground" Value="White"/>
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="Cursor" Value="Hand"/>
@@ -63,10 +71,10 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#006CBD"/>
+                                <Setter TargetName="border" Property="Background" Value="#4F46E5"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#005A9E"/>
+                                <Setter TargetName="border" Property="Background" Value="#4338CA"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -78,9 +86,9 @@
             <Setter Property="Height" Value="40"/>
             <Setter Property="Padding" Value="24,0"/>
             <Setter Property="FontSize" Value="14"/>
-            <Setter Property="Background" Value="White"/>
-            <Setter Property="Foreground" Value="#333333"/>
-            <Setter Property="BorderBrush" Value="#E0E0E0"/>
+            <Setter Property="Background" Value="{DynamicResource SPanelBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource STextBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource SBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Template">
@@ -94,7 +102,7 @@
                         </Border>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="border" Property="Background" Value="#F5F5F5"/>
+                                <Setter TargetName="border" Property="Background" Value="{DynamicResource SHoverBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -111,7 +119,7 @@
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
-            <TextBlock Grid.Row="0" Text="设置" FontSize="24" FontWeight="Bold" Foreground="#333333" Margin="0,0,0,25"/>
+            <TextBlock Grid.Row="0" Text="设置" FontSize="24" FontWeight="Bold" Foreground="{DynamicResource STextBrush}" Margin="0,0,0,25"/>
 
             <StackPanel Grid.Row="1">
                 <TextBlock Text="主页" Style="{StaticResource SettingsLabel}"/>
@@ -143,14 +151,15 @@
                 <TextBox x:Name="CustomPageHtmlTextBox" Style="{StaticResource SettingsTextBox}" Height="120" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Margin="0,0,0,20"/>
 
                 <TextBlock x:Name="PluginManagementLabel" Text="插件管理" Style="{StaticResource SettingsLabel}" Margin="0,0,0,10"/>
-                <ListBox x:Name="PluginListBox" Height="150" Margin="0,0,0,10" Background="White" BorderBrush="#E0E0E0" BorderThickness="1"/>
+                <ListBox x:Name="PluginListBox" Height="150" Margin="0,0,0,10" Background="{DynamicResource SPanelBrush}" Foreground="{DynamicResource STextBrush}" BorderBrush="{DynamicResource SBorderBrush}" BorderThickness="1"/>
                 <StackPanel Orientation="Horizontal" Margin="0,0,0,20">
                     <Button x:Name="EnablePluginButton" Content="启用" Style="{StaticResource SecondaryButton}" Click="EnablePluginButton_Click" Margin="0,0,5,0"/>
                     <Button x:Name="DisablePluginButton" Content="禁用" Style="{StaticResource SecondaryButton}" Click="DisablePluginButton_Click" Margin="0,0,5,0"/>
                     <Button x:Name="RefreshPluginsButton" Content="刷新" Style="{StaticResource SecondaryButton}" Click="RefreshPluginsButton_Click"/>
                 </StackPanel>
 
-                <CheckBox x:Name="OpenHomeCheckBox" Content="启动时打开主页" FontSize="14" Foreground="#333333"/>
+                <CheckBox x:Name="DarkModeCheckBox" Content="深色模式" FontSize="14" Foreground="{DynamicResource STextBrush}" Margin="0,0,0,8"/>
+                <CheckBox x:Name="OpenHomeCheckBox" Content="启动时打开主页" FontSize="14" Foreground="{DynamicResource STextBrush}"/>
             </StackPanel>
 
             <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,25,0,0">
